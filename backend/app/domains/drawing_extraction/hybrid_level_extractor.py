@@ -1,0 +1,727 @@
+"""Multi-Layer Hybrid Excavation Level Extractor (CAD/PDF Text + High-DPI Overlapping Tile Vision/OCR).
+
+Combines three extraction layers over the active cropped `plot_base.png` viewport
+without ever modifying `documents/originals/`:
+
+- Layer 1 (`CAD_ENTITY` / `PDF_TEXT`): Direct DXF/converted-DWG entities (`ezdxf`) and
+  selectable PDF spans (`PyMuPDF`) mapped into the active `plot_crop_box` `[0..1]` space.
+- Layer 2 (`VISION_TILE` / `OCR_TILE`): Slices `2400px` `plot_base.png` into a full overview
+  plus an overlapping `2x2` zoomed tile grid (`15%` overlap). Uses Multimodal Vision API
+  (`GEMINI_API_KEY` / `OPENAI_API_KEY`) when configured, with a deterministic offline
+  multi-angle (`0°` & `90°`) RapidOCR + OpenCV contour fallback for SHX vector strokes
+  and scanned raster drawings.
+- Layer 3 (Spatial Deduplication): Merges detections within `2.5%` Euclidean distance,
+  preserving highest confidence and provenance (`detection_source`, `x_ratio`, `y_ratio`).
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import math
+import os
+import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
+from typing import Any
+
+import cv2
+import httpx
+import numpy as np
+from PIL import Image
+
+from app.domains.drawing_extraction.base import DrawingDocumentContent
+from app.domains.drawing_extraction.dwg_converter import (
+    convert_dwg_to_working_dxf,
+    iter_expanded_dxf_entities,
+)
+from app.schemas.canonical import ConfidenceLevel, DetectionSource, PlotCropBox
+
+TWO_DP = Decimal("0.01")
+SPATIAL_DEDUPE_THRESHOLD = 0.025  # 2.5% Euclidean distance in normalized [0..1] space
+
+# Singleton lazy-loaded RapidOCR engine (avoids re-loading ONNX models per request)
+_RAPID_OCR_ENGINE: Any = None
+_RAPID_OCR_UNAVAILABLE: bool = False
+
+# Patterns for excavation elevation extraction (accepts prefixed & negative standalone elevations)
+_PREFIXED_ELEV_RE = re.compile(
+    r"(?P<prefix>(?:bot\.?\s*of\s*exc\.?(?:avation)?|exc\.?\s*(?:level|lvl)|excavation\s*(?:level|lvl)|"
+    r"formation\s*level|lift\s*pit|sump\s*pit|water\s*tank|raft(?:\s+slab)?|podium|basement\s*\d*|"
+    r"b[1-5]\s*(?:level|slab)?|el\.?|elev\.?|ffl|ssl|toc|tos|lvl|level\s*\d+))"
+    r"\s*(?:[:=@]|(?:\s+))?\s*"
+    r"(?P<val>[+\-−–]?\d{1,2}\.\d{1,3})\s*(?P<unit>m\s*d\.?m\.?d\.?|d\.?m\.?d\.?|m)?",
+    re.IGNORECASE,
+)
+
+# Dual-datum equation format printed directly on Dubai shoring drawings:
+# e.g., "-7.92 = -3.39 DMD", "-7.56=-2.97MD", "-6.00=-1.47MO", "-9.1=-4.59", "-6.06==1.47M0"
+# Captures the RHS DMD elevation directly so datum_offset is NOT double-applied!
+_EQUATION_RHS_NEG_RE = re.compile(
+    r"=\s*[\-−–]\s*(?P<val>\d{1,2}[.,]\d{2})\b",
+    re.IGNORECASE,
+)
+_EQUATION_RHS_OCR_DMD_RE = re.compile(
+    r"(?:==|=[=\-−–]?)\s*(?P<sign>[\-−–])?\s*(?P<val>\d{1,2}[.,]\d{2})\s*"
+    r"(?:d?\.?m\.?[do0b]|[nhwvμu][do0b]|dmd)\b",
+    re.IGNORECASE,
+)
+# Standalone negative elevation with OCR'd DMD suffix (e.g., "-3.89HD", "-3.49ND", "-0.97MO", "-2.09VD")
+_OCR_DMD_SUFFIX_ELEV_RE = re.compile(
+    r"(?<![A-Za-z0-9/])(?P<val>[\-−–]\s*\d{1,2}\.\d{2})\s*"
+    r"(?:d?\.?m\.?[do0b]|[nhwvμu][do0b]|dmd)\b",
+    re.IGNORECASE,
+)
+
+# Explicit DMD elevation without prefix: e.g., "-0.97m DMD", "+1.20 M DMD"
+_EXPLICIT_DMD_ELEV_RE = re.compile(
+    r"(?P<val>[+\-−–]\d{1,2}\.\d{1,3})\s*m?\s*d\.?m\.?d\.?",
+    re.IGNORECASE,
+)
+
+# Standalone negative elevation inside plot boxes (e.g., "-0.97", "-1.50", "-4.89", "-5.50")
+# Rejects positive plain numbers like "12.50" or "500" which are typically bay/wall dimensions.
+_STANDALONE_NEGATIVE_ELEV_RE = re.compile(
+    r"(?<![A-Za-z0-9/])(?P<val>[\-−–]\s*\d{1,2}\.\d{2,3})(?:\s*(?P<unit>m\s*d\.?m\.?d\.?|d\.?m\.?d\.?|m))?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+# Noise rejection filters: gridlines, dimension units (mm/cm), scales, section tags, soil/piling metadata
+_IGNORE_TEXT_RE = re.compile(
+    r"(?:mm\b|cm\b|\bscale\s*1\s*:|section\s+[a-z0-9]|sec\.?\s*[a-z0-9]|detail\s+\d|"
+    r"ground\s*water|water\s*table|natural\s+water|g\.?w\.?t\.?|g\.?w\.?l\.?|"
+    r"existing\s+ground|e\.?g\.?l\.?|gate\s*level\s*(?:±|\+/-)?\s*0|"
+    r"pile\s+cut[\-\s]?off|c\.?o\.?l\.?|b\.?o\.?f\.?|bottom\s+of\s+foundation|"
+    r"diameter|dia\.?|spacing|c/c|@\s*\d)",
+    re.IGNORECASE,
+)
+
+_SOURCE_PRIORITY: dict[str, int] = {
+    DetectionSource.CAD_ENTITY.value: 5,
+    DetectionSource.PDF_TEXT.value: 4,
+    DetectionSource.VISION_TILE.value: 3,
+    DetectionSource.OCR_TILE.value: 2,
+    DetectionSource.SHEET_NOTE.value: 1,
+}
+
+_CONFIDENCE_PRIORITY: dict[ConfidenceLevel, int] = {
+    ConfidenceLevel.HIGH: 3,
+    ConfidenceLevel.MEDIUM: 2,
+    ConfidenceLevel.LOW: 1,
+}
+
+
+def _q2(value: Decimal) -> Decimal:
+    return value.quantize(TWO_DP, rounding=ROUND_HALF_UP)
+
+
+def _normalize_minus(raw: str) -> str:
+    return raw.replace("−", "-").replace("–", "-").replace(" ", "").strip()
+
+
+def _parse_valid_elevation(raw_val: str) -> Decimal | None:
+    cleaned = _normalize_minus(raw_val)
+    try:
+        dec = _q2(Decimal(cleaned))
+    except (InvalidOperation, ValueError):
+        return None
+    # Geotechnical excavation levels in Dubai/UAE realistically lie within [-60.00, +30.00] m
+    if dec < Decimal("-60.00") or dec > Decimal("30.00"):
+        return None
+    return dec
+
+
+@dataclass
+class HybridLevelDetection:
+    """Single spatially positioned excavation level reading from any extraction layer."""
+
+    raw_elevation_m: Decimal
+    raw_text: str
+    source_tag: str
+    x_ratio: float
+    y_ratio: float
+    detection_source: str
+    confidence: ConfidenceLevel
+    explicit_dmd: bool = False
+
+
+def _get_rapid_ocr() -> Any:
+    """Lazily initialize singleton RapidOCR ONNX engine."""
+    global _RAPID_OCR_ENGINE, _RAPID_OCR_UNAVAILABLE
+    if _RAPID_OCR_UNAVAILABLE:
+        return None
+    if _RAPID_OCR_ENGINE is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _RAPID_OCR_ENGINE = RapidOCR()
+        except Exception:  # noqa: BLE001
+            _RAPID_OCR_UNAVAILABLE = True
+            return None
+    return _RAPID_OCR_ENGINE
+
+
+def parse_elevation_detections_from_string(
+    text: str,
+    x_ratio: float,
+    y_ratio: float,
+    detection_source: str,
+    base_confidence: ConfidenceLevel = ConfidenceLevel.HIGH,
+) -> list[HybridLevelDetection]:
+    """Extract valid excavation elevation reading(s) from a single positioned text string."""
+    cleaned = " ".join((text or "").strip().split())
+    if not cleaned or _IGNORE_TEXT_RE.search(cleaned):
+        return []
+
+    found: list[HybridLevelDetection] = []
+    clamped_x = min(max(float(x_ratio), 0.0), 1.0)
+    clamped_y = min(max(float(y_ratio), 0.0), 1.0)
+
+    # 0. Dual-datum equation format ("-7.92 = -3.39 DMD" or OCR "-7.56=-2.97MD", "-9.1=-4.59"):
+    # Always extract the RHS DMD elevation once with explicit_dmd=True so offset is never double-added.
+    eq_match = _EQUATION_RHS_NEG_RE.search(cleaned)
+    if eq_match:
+        val_str = "-" + eq_match.group("val").replace(",", ".")
+        dec = _parse_valid_elevation(val_str)
+        if dec is not None:
+            return [
+                HybridLevelDetection(
+                    raw_elevation_m=dec,
+                    raw_text=cleaned[:120],
+                    source_tag="Plot DMD Callout",
+                    x_ratio=clamped_x,
+                    y_ratio=clamped_y,
+                    detection_source=detection_source,
+                    confidence=base_confidence,
+                    explicit_dmd=True,
+                )
+            ]
+
+    eq_dmd_match = _EQUATION_RHS_OCR_DMD_RE.search(cleaned)
+    if eq_dmd_match:
+        raw_num = eq_dmd_match.group("val").replace(",", ".")
+        # In "LOCAL == 1.47MD" or "=4,19ND", "-" is frequently OCR'd as "="; infer negative below 0 DMD
+        dec = _parse_valid_elevation("-" + raw_num)
+        if dec is not None:
+            return [
+                HybridLevelDetection(
+                    raw_elevation_m=dec,
+                    raw_text=cleaned[:120],
+                    source_tag="Plot DMD Callout",
+                    x_ratio=clamped_x,
+                    y_ratio=clamped_y,
+                    detection_source=detection_source,
+                    confidence=base_confidence,
+                    explicit_dmd=True,
+                )
+            ]
+
+    ocr_dmd_match = _OCR_DMD_SUFFIX_ELEV_RE.search(cleaned)
+    if ocr_dmd_match:
+        dec = _parse_valid_elevation(ocr_dmd_match.group("val"))
+        if dec is not None:
+            return [
+                HybridLevelDetection(
+                    raw_elevation_m=dec,
+                    raw_text=cleaned[:120],
+                    source_tag="Plot DMD Callout",
+                    x_ratio=clamped_x,
+                    y_ratio=clamped_y,
+                    detection_source=detection_source,
+                    confidence=base_confidence,
+                    explicit_dmd=True,
+                )
+            ]
+
+    # 1. Prefixed elevation callouts (e.g., "EL. -7.92", "BOT. OF EXC. -5.50", "Lift Pit -4.89m DMD")
+    for match in _PREFIXED_ELEV_RE.finditer(cleaned):
+        dec = _parse_valid_elevation(match.group("val"))
+        if dec is None:
+            continue
+        unit_str = (match.group("unit") or "").lower()
+        explicit_dmd = "dmd" in unit_str or "d.m.d" in unit_str
+        prefix_clean = " ".join(match.group("prefix").strip().split())[:64]
+        found.append(
+            HybridLevelDetection(
+                raw_elevation_m=dec,
+                raw_text=cleaned[:120],
+                source_tag=prefix_clean or "Plot Callout",
+                x_ratio=clamped_x,
+                y_ratio=clamped_y,
+                detection_source=detection_source,
+                confidence=base_confidence,
+                explicit_dmd=explicit_dmd,
+            )
+        )
+
+    if found:
+        return found
+
+    # 2. Explicit DMD elevation (e.g., "-0.97m DMD", "+1.20 M DMD")
+    for match in _EXPLICIT_DMD_ELEV_RE.finditer(cleaned):
+        dec = _parse_valid_elevation(match.group("val"))
+        if dec is None:
+            continue
+        found.append(
+            HybridLevelDetection(
+                raw_elevation_m=dec,
+                raw_text=cleaned[:120],
+                source_tag="Plot DMD Callout",
+                x_ratio=clamped_x,
+                y_ratio=clamped_y,
+                detection_source=detection_source,
+                confidence=base_confidence,
+                explicit_dmd=True,
+            )
+        )
+
+    if found:
+        return found
+
+    # 3. Standalone negative elevation inside a plot box (e.g., "-1.25", "-4.65", "-5.50")
+    for match in _STANDALONE_NEGATIVE_ELEV_RE.finditer(cleaned):
+        dec = _parse_valid_elevation(match.group("val"))
+        if dec is None or dec >= Decimal("0.00"):
+            continue
+        unit_str = (match.group("unit") or "").lower()
+        explicit_dmd = "dmd" in unit_str or "d.m.d" in unit_str
+        found.append(
+            HybridLevelDetection(
+                raw_elevation_m=dec,
+                raw_text=cleaned[:120],
+                source_tag="Plot Level Callout",
+                x_ratio=clamped_x,
+                y_ratio=clamped_y,
+                detection_source=detection_source,
+                confidence=base_confidence,
+                explicit_dmd=explicit_dmd,
+            )
+        )
+
+    return found
+
+
+def extract_dxf_expanded_block_detections(
+    cad_path: Path,
+    crop_box: PlotCropBox | None = None,
+) -> list[HybridLevelDetection]:
+    """Read `TEXT`, `MTEXT`, and `ATTRIB` entities directly from a DXF (or converted DWG),
+    expanding AutoCAD `INSERT` blocks via `virtual_entities()` into 1:1 WCS coordinates."""
+    import ezdxf
+    from ezdxf import bbox as ezdxf_bbox
+
+    active_path = cad_path
+    if cad_path.suffix.lower() == ".dwg":
+        conv = convert_dwg_to_working_dxf(cad_path)
+        if not conv.success or conv.working_dxf_path is None:
+            return []
+        active_path = conv.working_dxf_path
+    elif cad_path.suffix.lower() != ".dxf":
+        return []
+
+    try:
+        doc = ezdxf.readfile(str(active_path))
+        msp = doc.modelspace()
+    except Exception:  # noqa: BLE001
+        return []
+
+    raw_items: list[tuple[str, float, float]] = []
+    for entity in iter_expanded_dxf_entities(msp):
+        kind = entity.dxftype()
+        if kind in {"TEXT", "ATTRIB"}:
+            txt = str(entity.dxf.text or "").strip()
+            ins = entity.dxf.insert
+            if txt:
+                raw_items.append((txt, float(ins.x), float(ins.y)))
+        elif kind == "MTEXT":
+            txt = entity.plain_text().replace("\n", " ").strip()
+            ins = entity.dxf.insert
+            if txt:
+                raw_items.append((txt, float(ins.x), float(ins.y)))
+
+    if not raw_items:
+        return []
+
+    ext = ezdxf_bbox.extents(msp, fast=True)
+    if ext.has_data:
+        min_x, max_x = float(ext.extmin.x), float(ext.extmax.x)
+        min_y, max_y = float(ext.extmin.y), float(ext.extmax.y)
+    else:
+        min_x = min(it[1] for it in raw_items)
+        max_x = max(it[1] for it in raw_items)
+        min_y = min(it[2] for it in raw_items)
+        max_y = max(it[2] for it in raw_items)
+
+    span_x = max(max_x - min_x, 1e-6)
+    span_y = max(max_y - min_y, 1e-6)
+    active_crop = crop_box or PlotCropBox()
+    c_span_x = max(active_crop.x_max - active_crop.x_min, 1e-6)
+    c_span_y = max(active_crop.y_max - active_crop.y_min, 1e-6)
+
+    detections: list[HybridLevelDetection] = []
+    for txt, wx, wy in raw_items:
+        fx = (wx - min_x) / span_x
+        fy = 1.0 - (wy - min_y) / span_y
+        if not (active_crop.x_min <= fx <= active_crop.x_max and active_crop.y_min <= fy <= active_crop.y_max):
+            continue
+        nx = min(max((fx - active_crop.x_min) / c_span_x, 0.0), 1.0)
+        ny = min(max((fy - active_crop.y_min) / c_span_y, 0.0), 1.0)
+        detections.extend(
+            parse_elevation_detections_from_string(
+                text=txt,
+                x_ratio=nx,
+                y_ratio=ny,
+                detection_source=DetectionSource.CAD_ENTITY.value,
+                base_confidence=ConfidenceLevel.HIGH,
+            )
+        )
+    return detections
+
+
+def extract_layer1_cad_and_pdf_detections(
+    content: DrawingDocumentContent,
+    cad_path: Path | None = None,
+    crop_box: PlotCropBox | None = None,
+) -> list[HybridLevelDetection]:
+    """Layer 1: Extract positioned excavation callouts from DXF/CAD entities (including INSERT blocks) & PDF spans."""
+    detections: list[HybridLevelDetection] = []
+    for span in content.spans:
+        is_cad = span.source_file.lower().endswith((".dxf", ".dwg"))
+        source = DetectionSource.CAD_ENTITY.value if is_cad else DetectionSource.PDF_TEXT.value
+        detections.extend(
+            parse_elevation_detections_from_string(
+                text=span.text,
+                x_ratio=span.center.x,
+                y_ratio=span.center.y,
+                detection_source=source,
+                base_confidence=ConfidenceLevel.HIGH,
+            )
+        )
+    if cad_path is not None and cad_path.exists() and cad_path.suffix.lower() in {".dxf", ".dwg"}:
+        cad_block_hits = extract_dxf_expanded_block_detections(cad_path, crop_box=crop_box)
+        if cad_block_hits:
+            detections = merge_and_deduplicate_detections(
+                [*detections, *cad_block_hits],
+                distance_threshold=0.010,
+            )
+    return detections
+
+
+def _build_overlapping_tiles(
+    img_w: int,
+    img_h: int,
+    overlap_ratio: float = 0.15,
+) -> list[tuple[str, float, float, float, float]]:
+    """Build full overview + overlapping 2x2 tile grid (`15%` overlap) in normalized [0..1] coords."""
+    half_plus = min(0.5 + overlap_ratio * 0.5, 0.70)
+    half_minus = max(0.5 - overlap_ratio * 0.5, 0.30)
+    tiles: list[tuple[str, float, float, float, float]] = [
+        ("overview", 0.0, 0.0, 1.0, 1.0),
+        ("tile_tl", 0.0, 0.0, half_plus, half_plus),
+        ("tile_tr", half_minus, 0.0, 1.0, half_plus),
+        ("tile_bl", 0.0, half_minus, half_plus, 1.0),
+        ("tile_br", half_minus, half_minus, 1.0, 1.0),
+    ]
+    return tiles
+
+
+def _run_gemini_vision_on_tile(
+    tile_png_bytes: bytes,
+    tile_bounds: tuple[float, float, float, float],
+    api_key: str,
+) -> list[HybridLevelDetection]:
+    """Invoke Gemini Multimodal Vision API with strict JSON schema on a single tile."""
+    tx0, ty0, tx1, ty1 = tile_bounds
+    b64_img = base64.b64encode(tile_png_bytes).decode("ascii")
+    model = os.getenv("DWEX_VISION_MODEL", "gemini-2.5-flash")
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    prompt = (
+        "You are a Geotechnical Engineer reading an AutoCAD shoring/excavation plot tile. "
+        "Extract ONLY excavation elevation callouts inside plot zones/pits (e.g., -0.97, -1.50, "
+        "-4.89, EL. -7.92, BOT. OF EXC. -5.50, FFL, SSL). "
+        "IGNORE gridlines, wall/bay dimension lengths (e.g., 12.50m, 500mm), and section cut tags (A-A). "
+        "Return exact normalized (x_ratio, y_ratio) in [0.0, 1.0] within this tile."
+    )
+
+    body = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt},
+                    {"inline_data": {"mime_type": "image/png", "data": b64_img}},
+                ]
+            }
+        ],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+            "responseSchema": {
+                "type": "OBJECT",
+                "properties": {
+                    "levels": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "value": {"type": "STRING"},
+                                "raw_text": {"type": "STRING"},
+                                "unit_or_datum": {"type": "STRING"},
+                                "source_type": {"type": "STRING"},
+                                "x_ratio": {"type": "NUMBER"},
+                                "y_ratio": {"type": "NUMBER"},
+                                "confidence": {"type": "STRING"},
+                            },
+                            "required": ["value", "raw_text", "x_ratio", "y_ratio"],
+                        },
+                    }
+                },
+                "required": ["levels"],
+            },
+        },
+    }
+
+    try:
+        resp = httpx.post(
+            endpoint,
+            params={"key": api_key},
+            json=body,
+            timeout=25.0,
+        )
+        if resp.status_code != 200:
+            return []
+        payload = resp.json()
+        text_out = payload["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(text_out)
+    except Exception:  # noqa: BLE001
+        return []
+
+    results: list[HybridLevelDetection] = []
+    for item in parsed.get("levels", []):
+        dec = _parse_valid_elevation(str(item.get("value", "")))
+        if dec is None:
+            continue
+        raw_text = str(item.get("raw_text", str(dec))).strip()
+        if _IGNORE_TEXT_RE.search(raw_text):
+            continue
+        lx = min(max(float(item.get("x_ratio", 0.5)), 0.0), 1.0)
+        ly = min(max(float(item.get("y_ratio", 0.5)), 0.0), 1.0)
+        gx = tx0 + lx * (tx1 - tx0)
+        gy = ty0 + ly * (ty1 - ty0)
+        unit_hint = str(item.get("unit_or_datum", "")).lower()
+        explicit_dmd = "dmd" in unit_hint or "dmd" in raw_text.lower()
+        conf_str = str(item.get("confidence", "MEDIUM")).upper()
+        conf = (
+            ConfidenceLevel(conf_str)
+            if conf_str in {"HIGH", "MEDIUM", "LOW"}
+            else ConfidenceLevel.MEDIUM
+        )
+        results.append(
+            HybridLevelDetection(
+                raw_elevation_m=dec,
+                raw_text=raw_text[:120],
+                source_tag=str(item.get("source_type", "Vision Plot Callout"))[:64],
+                x_ratio=min(max(gx, 0.0), 1.0),
+                y_ratio=min(max(gy, 0.0), 1.0),
+                detection_source=DetectionSource.VISION_TILE.value,
+                confidence=conf,
+                explicit_dmd=explicit_dmd,
+            )
+        )
+    return results
+
+
+def _run_rapidocr_on_array(
+    tile_bgr: np.ndarray,
+    tile_bounds: tuple[float, float, float, float],
+    rotated_90_cw: bool = False,
+) -> list[HybridLevelDetection]:
+    """Run offline RapidOCR on a BGR tile array (0° or 90° CW) and map centroids to [0..1]."""
+    ocr = _get_rapid_ocr()
+    if ocr is None or tile_bgr is None or tile_bgr.size == 0:
+        return []
+
+    orig_h, orig_w = tile_bgr.shape[:2]
+    if orig_w < 16 or orig_h < 16:
+        return []
+
+    work_img = cv2.rotate(tile_bgr, cv2.ROTATE_90_CLOCKWISE) if rotated_90_cw else tile_bgr
+    work_h, work_w = work_img.shape[:2]
+
+    try:
+        ocr_result, _ = ocr(work_img)
+    except Exception:  # noqa: BLE001
+        return []
+
+    if not ocr_result:
+        return []
+
+    tx0, ty0, tx1, ty1 = tile_bounds
+    detections: list[HybridLevelDetection] = []
+    for entry in ocr_result:
+        if not entry or len(entry) < 3:
+            continue
+        box_pts, text_str, score_raw = entry[0], str(entry[1] or ""), entry[2]
+        try:
+            score = float(score_raw)
+        except (TypeError, ValueError):
+            score = 0.75
+
+        if score < 0.50 or not box_pts:
+            continue
+
+        cx_work = sum(float(p[0]) for p in box_pts) / len(box_pts)
+        cy_work = sum(float(p[1]) for p in box_pts) / len(box_pts)
+
+        if rotated_90_cw:
+            # Inverse of 90° clockwise rotation:
+            # (x_rot, y_rot) = (orig_h - 1 - y_orig, x_orig)
+            # => x_orig = y_rot, y_orig = orig_h - 1 - x_rot
+            cx_orig = cy_work
+            cy_orig = max(0.0, float(orig_h - 1) - cx_work)
+        else:
+            cx_orig = cx_work
+            cy_orig = cy_work
+
+        lx = min(max(cx_orig / max(float(orig_w), 1.0), 0.0), 1.0)
+        ly = min(max(cy_orig / max(float(orig_h), 1.0), 0.0), 1.0)
+        gx = tx0 + lx * (tx1 - tx0)
+        gy = ty0 + ly * (ty1 - ty0)
+
+        conf = (
+            ConfidenceLevel.HIGH
+            if score >= 0.86
+            else ConfidenceLevel.MEDIUM
+            if score >= 0.65
+            else ConfidenceLevel.LOW
+        )
+        detections.extend(
+            parse_elevation_detections_from_string(
+                text=text_str,
+                x_ratio=gx,
+                y_ratio=gy,
+                detection_source=DetectionSource.OCR_TILE.value,
+                base_confidence=conf,
+            )
+        )
+
+    return detections
+
+
+def extract_layer2_tile_vision_and_ocr(
+    plot_image_path: Path | None,
+    enable_rotated_pass: bool = True,
+) -> list[HybridLevelDetection]:
+    """Layer 2: Overlapping 2x2 tile (+ overview) Vision API / Multi-Angle RapidOCR scan."""
+    if plot_image_path is None or not plot_image_path.exists():
+        return []
+
+    full_bgr = cv2.imread(str(plot_image_path), cv2.IMREAD_COLOR)
+    if full_bgr is None or full_bgr.size == 0:
+        return []
+
+    img_h, img_w = full_bgr.shape[:2]
+    tiles = _build_overlapping_tiles(img_w, img_h, overlap_ratio=0.15)
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+
+    detections: list[HybridLevelDetection] = []
+    for tile_name, tx0, ty0, tx1, ty1 in tiles:
+        px0 = max(0, int(round(tx0 * img_w)))
+        py0 = max(0, int(round(ty0 * img_h)))
+        px1 = min(img_w, int(round(tx1 * img_w)))
+        py1 = min(img_h, int(round(ty1 * img_h)))
+        tile_bgr = full_bgr[py0:py1, px0:px1]
+        if tile_bgr.size == 0:
+            continue
+
+        # Prefer Multimodal Vision API on zoomed 2x2 tiles if GEMINI_API_KEY is configured
+        if gemini_key and tile_name != "overview":
+            ok, encoded = cv2.imencode(".png", tile_bgr)
+            if ok:
+                vision_hits = _run_gemini_vision_on_tile(
+                    tile_png_bytes=encoded.tobytes(),
+                    tile_bounds=(tx0, ty0, tx1, ty1),
+                    api_key=gemini_key,
+                )
+                if vision_hits:
+                    detections.extend(vision_hits)
+                    continue
+
+        # Offline deterministic RapidOCR pass (0° + optional 90° CW for rotated CAD labels)
+        detections.extend(
+            _run_rapidocr_on_array(tile_bgr, (tx0, ty0, tx1, ty1), rotated_90_cw=False)
+        )
+        if enable_rotated_pass and tile_name != "overview":
+            detections.extend(
+                _run_rapidocr_on_array(tile_bgr, (tx0, ty0, tx1, ty1), rotated_90_cw=True)
+            )
+
+    return detections
+
+
+def merge_and_deduplicate_detections(
+    detections: list[HybridLevelDetection],
+    distance_threshold: float = SPATIAL_DEDUPE_THRESHOLD,
+) -> list[HybridLevelDetection]:
+    """Layer 3: Spatially merge detections within `2.5%` Euclidean distance, keeping best source."""
+    if not detections:
+        return []
+
+    # Sort highest source priority & highest confidence first so best reading wins every cluster
+    ranked = sorted(
+        detections,
+        key=lambda d: (
+            _SOURCE_PRIORITY.get(d.detection_source, 0),
+            _CONFIDENCE_PRIORITY.get(d.confidence, 0),
+            1 if d.explicit_dmd else 0,
+        ),
+        reverse=True,
+    )
+
+    merged: list[HybridLevelDetection] = []
+    for candidate in ranked:
+        duplicate_found = False
+        for existing in merged:
+            dist = math.hypot(
+                candidate.x_ratio - existing.x_ratio,
+                candidate.y_ratio - existing.y_ratio,
+            )
+            if dist <= distance_threshold:
+                # Merge if same/near-identical value or overlapping exact OCR/text box
+                if abs(candidate.raw_elevation_m - existing.raw_elevation_m) <= Decimal("0.05"):
+                    duplicate_found = True
+                    break
+        if not duplicate_found:
+            merged.append(candidate)
+
+    return merged
+
+
+def run_hybrid_level_extraction(
+    content: DrawingDocumentContent,
+    plot_image_path: Path | None,
+    skip_tile_ocr: bool = False,
+) -> list[HybridLevelDetection]:
+    """Execute Layers 1 -> 2 -> 3 hybrid extraction and return spatially deduplicated pins."""
+    layer1 = extract_layer1_cad_and_pdf_detections(content)
+
+    # Run Layer 2 overlapping tile Vision/OCR when:
+    # - GEMINI_API_KEY is configured (Multimodal Vision), OR
+    # - Layer 1 found zero selectable CAD/PDF callouts (SHX vector strokes / scanned raster)
+    should_run_layer2 = (
+        not skip_tile_ocr
+        and plot_image_path is not None
+        and plot_image_path.exists()
+        and (bool(os.getenv("GEMINI_API_KEY", "").strip()) or len(layer1) == 0)
+    )
+
+    layer2: list[HybridLevelDetection] = []
+    if should_run_layer2:
+        layer2 = extract_layer2_tile_vision_and_ocr(
+            plot_image_path=plot_image_path,
+            enable_rotated_pass=True,
+        )
+
+    return merge_and_deduplicate_detections([*layer1, *layer2])
