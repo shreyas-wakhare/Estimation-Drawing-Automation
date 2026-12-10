@@ -1271,6 +1271,8 @@ def approve_levels(
                 update={
                     "level_id": target_level.level_id,
                     "excavation_level_dmd": target_level.excavation_level_dmd,
+                    "raw_elevation_m": target_level.raw_elevation_m,
+                    "datum_offset_m": target_level.datum_offset_m,
                     "color_hex": target_level.color_hex,
                 }
             )

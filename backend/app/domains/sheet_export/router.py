@@ -275,6 +275,8 @@ def reassign_zone_endpoint(
             if target_level is not None:
                 updates["level_id"] = target_level.level_id
                 updates["excavation_level_dmd"] = target_level.excavation_level_dmd
+                updates["raw_elevation_m"] = target_level.raw_elevation_m
+                updates["datum_offset_m"] = target_level.datum_offset_m
                 updates["color_hex"] = target_level.color_hex
             if payload.reset_label_position:
                 updates["label_x"] = None

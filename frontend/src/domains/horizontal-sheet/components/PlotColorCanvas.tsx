@@ -42,13 +42,30 @@ function clamp01(val: number): number {
   return Math.min(Math.max(val, 0), 1)
 }
 
-function formatSignedLevel(value: string): string {
+function formatSignedNumber(value: string): string {
   const parsed = Number.parseFloat(value)
   if (!Number.isFinite(parsed)) {
-    return `${value}m DMD`
+    return value
   }
   const sign = parsed >= 0 ? '+' : ''
-  return `${sign}${parsed.toFixed(2)}m DMD`
+  return `${sign}${parsed.toFixed(2)}`
+}
+
+function formatDualPillLabel(
+  levelId: string,
+  excavationLevelDmd: string,
+  rawElevationM: string | null | undefined,
+): string {
+  const dmdNum = Number.parseFloat(excavationLevelDmd)
+  const rawNum = rawElevationM != null ? Number.parseFloat(rawElevationM) : Number.NaN
+  if (
+    Number.isFinite(dmdNum) &&
+    Number.isFinite(rawNum) &&
+    Math.abs(dmdNum - rawNum) >= 0.01
+  ) {
+    return `${levelId} / ${formatSignedNumber(rawElevationM!)} = ${formatSignedNumber(excavationLevelDmd)}m DMD`
+  }
+  return `${levelId} / ${formatSignedNumber(excavationLevelDmd)}m DMD`
 }
 
 function nearestPillEdgePoint(
@@ -421,10 +438,14 @@ export function PlotColorCanvas({
               const isCompact = visibleArr.length > 8
               const anchorX = fitRect.x + zone.label_anchor.x * fitRect.width
               const anchorY = fitRect.y + zone.label_anchor.y * fitRect.height
-              const labelText = `${zone.level_id} / ${formatSignedLevel(zone.excavation_level_dmd)}`
+              const labelText = formatDualPillLabel(
+                zone.level_id,
+                zone.excavation_level_dmd,
+                zone.raw_elevation_m,
+              )
               const pillW = isCompact
-                ? Math.max(labelText.length * 5.6 + 18, 104)
-                : Math.max(labelText.length * 6.2 + 22, 120)
+                ? Math.max(labelText.length * 5.2 + 18, 104)
+                : Math.max(labelText.length * 5.8 + 20, 120)
               const pillH = isCompact ? 18 : 21
 
               const override = liveDragCenter[zone.zone_id]
@@ -564,9 +585,9 @@ export function PlotColorCanvas({
                     />
                     <Text
                       x={12}
-                      y={5.5}
+                      y={isCompact ? 4.5 : 5.5}
                       text={labelText}
-                      fontSize={10}
+                      fontSize={isCompact ? 9 : 10}
                       fontStyle="bold"
                       fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
                       fill="#0F172A"

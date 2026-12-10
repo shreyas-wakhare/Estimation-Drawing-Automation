@@ -59,8 +59,29 @@ _PREFIXED_ELEV_RE = re.compile(
 # Dual-datum equation format printed directly on Dubai shoring drawings:
 # e.g., "-7.92 = -3.39 DMD", "-7.56=-2.97MD", "-6.00=-1.47MO", "-9.1=-4.59", "-6.06==1.47M0"
 # Captures the RHS DMD elevation directly so datum_offset is NOT double-applied!
+_EQUATION_LHS_ELEV_RE = re.compile(
+    r"(?<![A-Za-z0-9/])(?P<lhs>[+\-−–]?\s*\d{1,2}[.,]\d{1,3})\s*(?:m\.?\s*)?(?:==|=)",
+    re.IGNORECASE,
+)
 _EQUATION_RHS_NEG_RE = re.compile(
-    r"=\s*[\-−–]\s*(?P<val>\d{1,2}[.,]\d{2})\b",
+    r"=\s*[\-−–]\s*(?P<val>\d{1,2}[.,]\d{1,3})(?![0-9])",
+    re.IGNORECASE,
+)
+_SPLIT_LHS_NUMERIC_RE = re.compile(
+    r"^(?:(?:el\.?|elev\.?|ffl|ssl|bot\.?\s*of\s*exc\.?|lvl)\s*[:=]?\s*)?"
+    r"[+\-−–]\s*\d{1,2}[.,]\d{1,3}\s*(?:m\b)?$",
+    re.IGNORECASE,
+)
+_ROW_CONNECTOR_TOKEN_RE = re.compile(r"^(?:m\.?\s*)?={1,2}$|^[:/]$", re.IGNORECASE)
+_ROW_STARTS_WITH_CONNECTOR_RE = re.compile(r"^(?:m\.?\s*)?={1,2}\s*[+\-−–]?\d", re.IGNORECASE)
+_ROW_ENDS_WITH_CONNECTOR_OR_PREFIX_RE = re.compile(
+    r"(?:={1,2}|:|(?:el\.?|elev\.?|exc\.?\s*lev\.?|bot\.?\s*of\s*exc\.?|lvl|ffl|ssl))$",
+    re.IGNORECASE,
+)
+_ROW_PURE_UNIT_TOKEN_RE = re.compile(r"^(?:m\.?\s*)?d\.?m\.?d\.?$|^m\.?$", re.IGNORECASE)
+_HAS_NUMBER_RE = re.compile(r"[+\-−–]?\d{1,2}[.,]\d{1,3}")
+_SPLIT_RHS_WITH_NUM_RE = re.compile(
+    r"(?:^(?:m\.?\s*)?={1,2}\s*[+\-−–]?\d)|(?:[+\-−–]\s*\d{1,2}[.,]\d{1,3}.*d\.?m\.?d\.?)",
     re.IGNORECASE,
 )
 _EQUATION_RHS_OCR_DMD_RE = re.compile(
@@ -145,6 +166,173 @@ class HybridLevelDetection:
     detection_source: str
     confidence: ConfidenceLevel
     explicit_dmd: bool = False
+    local_reference_m: Decimal | None = None
+
+
+def _extract_lhs_local_elevation(cleaned: str, rhs_dmd: Decimal) -> Decimal | None:
+    """Extract LHS local elevation (e.g. `-5.50` in `-5.50 = -0.97 DMD`) when distinct from RHS."""
+    match = _EQUATION_LHS_ELEV_RE.search(cleaned)
+    if not match:
+        return None
+    lhs_dec = _parse_valid_elevation(match.group("lhs").replace(",", "."))
+    if lhs_dec is None:
+        return None
+    if abs(rhs_dmd - lhs_dec) < Decimal("0.01"):
+        return None
+    return lhs_dec
+
+
+def recombine_split_dual_datum_tokens(
+    items: list[tuple[str, float, float, str]],
+    max_dy: float = 0.025,
+    max_dx: float = 0.065,
+    max_dist: float = 0.065,
+    row_max_dy: float = 0.012,
+    row_step_dx: float = 0.055,
+) -> list[tuple[str, float, float, str]]:
+    """Recombine split CAD/PDF dual-datum text tokens in two universal, drawing-independent passes:
+
+    - **Pass 1 (Same-Row Multi-Token Chaining):** Left-to-right assembly of adjacent tokens on
+      the same horizontal row (`abs(dy) <= 0.012`, consecutive step `dx <= 0.055`) linked by
+      connectors (`=`, `m=`, `==`, `:`) or trailing unit tokens (`DMD`, `m DMD`). Handles 2-, 3-,
+      and 4-part CAD block attribute callouts like `["-5.50", "m=", "-0.97", "DMD"]` ->
+      `"-5.50 m= -0.97 DMD"` AND `["-0.97", "DMD"]` -> `"-0.97 DMD"` without ever merging
+      unrelated adjacent pit numbers or letting an LHS token steal a bare `"DMD"` unit.
+    - **Pass 2 (2D Proximity / Stacked Split-Equation Pairing):** Merges vertically stacked or
+      rotated pairs (`abs(dy) <= 0.025`, `abs(dx) <= 0.065`, `hypot <= 0.065`) where one token
+      is a standalone signed decimal and the companion contains BOTH a numeric elevation AND
+      `=` / `DMD`, recombining them at their geometric midpoint `(x, y)`.
+    """
+    if len(items) < 2:
+        return list(items)
+
+    # --- Pass 1: Same-Row Left-to-Right Connector & Unit Chaining ---
+    cleaned_items: list[tuple[str, float, float, str]] = []
+    for txt, x, y, src in items:
+        clean = " ".join((txt or "").strip().split())
+        if clean:
+            cleaned_items.append((clean, float(x), float(y), src))
+    if len(cleaned_items) < 2:
+        return cleaned_items
+
+    # Sort strictly by y-bands then x ascending so left-to-right row scanning is deterministic
+    cleaned_items.sort(key=lambda it: (round(it[2] / max(row_max_dy, 1e-4)), it[1]))
+
+    # Group into horizontal rows (each row has all items within `row_max_dy` of row anchor y)
+    rows: list[list[tuple[str, float, float, str]]] = []
+    for it in cleaned_items:
+        placed = False
+        for row in reversed(rows[-8:]):
+            if abs(it[2] - row[0][2]) <= row_max_dy:
+                row.append(it)
+                placed = True
+                break
+        if not placed:
+            rows.append([it])
+
+    row_merged: list[tuple[str, float, float, str]] = []
+    for row in rows:
+        row.sort(key=lambda it: it[1])
+        # Track active chain: (text, x_first, x_last, y_sum, count, src)
+        cur_txt, cur_x0, cur_x1, cur_ysum, cur_n, cur_src = (
+            row[0][0],
+            row[0][1],
+            row[0][1],
+            row[0][2],
+            1,
+            row[0][3],
+        )
+        for nxt_txt, nxt_x, nxt_y, nxt_src in row[1:]:
+            step_dx = nxt_x - cur_x1
+            should_chain = False
+            if -0.002 <= step_dx <= row_step_dx:
+                nxt_is_conn = bool(_ROW_CONNECTOR_TOKEN_RE.match(nxt_txt))
+                nxt_starts_conn = bool(_ROW_STARTS_WITH_CONNECTOR_RE.match(nxt_txt))
+                nxt_is_unit = bool(_ROW_PURE_UNIT_TOKEN_RE.match(nxt_txt))
+                cur_ends_conn = bool(_ROW_ENDS_WITH_CONNECTOR_OR_PREFIX_RE.search(cur_txt))
+                cur_has_num = bool(_HAS_NUMBER_RE.search(cur_txt))
+                nxt_has_num = bool(_HAS_NUMBER_RE.search(nxt_txt))
+
+                if (
+                    (cur_has_num and (nxt_is_conn or nxt_starts_conn))
+                    or (cur_has_num and nxt_is_unit and "dmd" not in cur_txt.lower())
+                    or (cur_ends_conn and nxt_has_num)
+                ):
+                    should_chain = True
+
+            if should_chain:
+                cur_txt = f"{cur_txt} {nxt_txt}"
+                cur_x1 = max(cur_x1, nxt_x)
+                cur_ysum += nxt_y
+                cur_n += 1
+            else:
+                row_merged.append((cur_txt, (cur_x0 + cur_x1) * 0.5, cur_ysum / cur_n, cur_src))
+                cur_txt, cur_x0, cur_x1, cur_ysum, cur_n, cur_src = (
+                    nxt_txt,
+                    nxt_x,
+                    nxt_x,
+                    nxt_y,
+                    1,
+                    nxt_src,
+                )
+        row_merged.append((cur_txt, (cur_x0 + cur_x1) * 0.5, cur_ysum / cur_n, cur_src))
+
+    if len(row_merged) < 2:
+        return row_merged
+
+    # --- Pass 2: 2D Proximity / Stacked Split-Equation Pairing ---
+    ordered = sorted(row_merged, key=lambda it: (round(it[2], 3), it[1]))
+    used = [False] * len(ordered)
+    combined: list[tuple[str, float, float, str]] = []
+
+    for i, (txt_a, xa, ya, src_a) in enumerate(ordered):
+        if used[i]:
+            continue
+        can_be_lhs = (
+            "=" not in txt_a
+            and "dmd" not in txt_a.lower()
+            and "d.m.d" not in txt_a.lower()
+            and bool(_SPLIT_LHS_NUMERIC_RE.match(txt_a))
+        )
+        if can_be_lhs:
+            best_j = -1
+            best_dist = float("inf")
+            for j, (txt_b, xb, yb, _src_b) in enumerate(ordered):
+                if j == i or used[j]:
+                    continue
+                dx = abs(xb - xa)
+                dy = abs(yb - ya)
+                if dy > max_dy or dx > max_dx:
+                    continue
+                dist = math.hypot(dx, dy)
+                if dist > max_dist:
+                    continue
+                # Companion MUST carry an actual RHS numeric elevation + ('=' or 'DMD'),
+                # never a bare unit string and never an already-complete LHS=RHS equation.
+                if not _SPLIT_RHS_WITH_NUM_RE.search(txt_b):
+                    continue
+                if "=" in txt_b and not re.match(r"^(?:m\.?\s*)?=", txt_b, re.IGNORECASE):
+                    continue
+                if dist < best_dist:
+                    best_dist = dist
+                    best_j = j
+
+            if best_j >= 0:
+                txt_b, xb, yb, _src_b = ordered[best_j]
+                used[i] = True
+                used[best_j] = True
+                fused_text = (
+                    f"{txt_a} {txt_b}"
+                    if re.match(r"^(?:m\.?\s*)?=", txt_b, re.IGNORECASE)
+                    else f"{txt_a} = {txt_b}"
+                )
+                combined.append((fused_text, (xa + xb) * 0.5, (ya + yb) * 0.5, src_a))
+                continue
+
+        used[i] = True
+        combined.append((txt_a, xa, ya, src_a))
+
+    return combined
 
 
 def _get_rapid_ocr() -> Any:
@@ -186,6 +374,7 @@ def parse_elevation_detections_from_string(
         val_str = "-" + eq_match.group("val").replace(",", ".")
         dec = _parse_valid_elevation(val_str)
         if dec is not None:
+            local_ref = _extract_lhs_local_elevation(cleaned, dec)
             return [
                 HybridLevelDetection(
                     raw_elevation_m=dec,
@@ -196,6 +385,7 @@ def parse_elevation_detections_from_string(
                     detection_source=detection_source,
                     confidence=base_confidence,
                     explicit_dmd=True,
+                    local_reference_m=local_ref,
                 )
             ]
 
@@ -205,6 +395,7 @@ def parse_elevation_detections_from_string(
         # In "LOCAL == 1.47MD" or "=4,19ND", "-" is frequently OCR'd as "="; infer negative below 0 DMD
         dec = _parse_valid_elevation("-" + raw_num)
         if dec is not None:
+            local_ref = _extract_lhs_local_elevation(cleaned, dec)
             return [
                 HybridLevelDetection(
                     raw_elevation_m=dec,
@@ -215,6 +406,7 @@ def parse_elevation_detections_from_string(
                     detection_source=detection_source,
                     confidence=base_confidence,
                     explicit_dmd=True,
+                    local_reference_m=local_ref,
                 )
             ]
 
@@ -360,7 +552,7 @@ def extract_dxf_expanded_block_detections(
     c_span_x = max(active_crop.x_max - active_crop.x_min, 1e-6)
     c_span_y = max(active_crop.y_max - active_crop.y_min, 1e-6)
 
-    detections: list[HybridLevelDetection] = []
+    norm_tokens: list[tuple[str, float, float, str]] = []
     for txt, wx, wy in raw_items:
         fx = (wx - min_x) / span_x
         fy = 1.0 - (wy - min_y) / span_y
@@ -368,6 +560,11 @@ def extract_dxf_expanded_block_detections(
             continue
         nx = min(max((fx - active_crop.x_min) / c_span_x, 0.0), 1.0)
         ny = min(max((fy - active_crop.y_min) / c_span_y, 0.0), 1.0)
+        norm_tokens.append((txt, nx, ny, active_path.name))
+
+    fused_tokens = recombine_split_dual_datum_tokens(norm_tokens)
+    detections: list[HybridLevelDetection] = []
+    for txt, nx, ny, _src_name in fused_tokens:
         detections.extend(
             parse_elevation_detections_from_string(
                 text=txt,
@@ -386,15 +583,19 @@ def extract_layer1_cad_and_pdf_detections(
     crop_box: PlotCropBox | None = None,
 ) -> list[HybridLevelDetection]:
     """Layer 1: Extract positioned excavation callouts from DXF/CAD entities (including INSERT blocks) & PDF spans."""
+    raw_span_tokens = [
+        (span.text, span.center.x, span.center.y, span.source_file) for span in content.spans
+    ]
+    fused_span_tokens = recombine_split_dual_datum_tokens(raw_span_tokens)
     detections: list[HybridLevelDetection] = []
-    for span in content.spans:
-        is_cad = span.source_file.lower().endswith((".dxf", ".dwg"))
+    for txt, nx, ny, src_file in fused_span_tokens:
+        is_cad = src_file.lower().endswith((".dxf", ".dwg"))
         source = DetectionSource.CAD_ENTITY.value if is_cad else DetectionSource.PDF_TEXT.value
         detections.extend(
             parse_elevation_detections_from_string(
-                text=span.text,
-                x_ratio=span.center.x,
-                y_ratio=span.center.y,
+                text=txt,
+                x_ratio=nx,
+                y_ratio=ny,
                 detection_source=source,
                 base_confidence=ConfidenceLevel.HIGH,
             )
@@ -676,6 +877,7 @@ def merge_and_deduplicate_detections(
             _SOURCE_PRIORITY.get(d.detection_source, 0),
             _CONFIDENCE_PRIORITY.get(d.confidence, 0),
             1 if d.explicit_dmd else 0,
+            1 if d.local_reference_m is not None else 0,
         ),
         reverse=True,
     )
@@ -691,6 +893,8 @@ def merge_and_deduplicate_detections(
             if dist <= distance_threshold:
                 # Merge if same/near-identical value or overlapping exact OCR/text box
                 if abs(candidate.raw_elevation_m - existing.raw_elevation_m) <= Decimal("0.05"):
+                    if existing.local_reference_m is None and candidate.local_reference_m is not None:
+                        existing.local_reference_m = candidate.local_reference_m
                     duplicate_found = True
                     break
         if not duplicate_found:

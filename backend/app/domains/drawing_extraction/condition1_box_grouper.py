@@ -508,6 +508,107 @@ def _run_relaxed_fallback_ocr(
     return hits, bboxes
 
 
+def _infer_consensus_median_offset(
+    diffs: list[Decimal],
+    agreement_tol: Decimal = Decimal("0.05"),
+    min_consistent_pairs: int = 2,
+) -> Decimal | None:
+    """Self-calibrate dominant `DMD - Local` offset when >= `min_consistent_pairs` agree within ±0.05 m."""
+    if len(diffs) < min_consistent_pairs:
+        return None
+    best_cluster: list[Decimal] = []
+    for pivot in diffs:
+        cluster = [d for d in diffs if abs(d - pivot) <= agreement_tol]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+    if len(best_cluster) < min_consistent_pairs:
+        return None
+    best_cluster.sort()
+    mid = len(best_cluster) // 2
+    if len(best_cluster) % 2 == 1:
+        return quantize_m(best_cluster[mid])
+    return quantize_m((best_cluster[mid - 1] + best_cluster[mid]) / Decimal("2"))
+
+
+def _suppress_spatial_local_dmd_twins(
+    detections: list[HybridLevelDetection],
+    datum_offset: Decimal,
+    max_distance: float = 0.075,
+    offset_tolerance: Decimal = Decimal("0.05"),
+) -> list[HybridLevelDetection]:
+    """Self-calibrating 2D spatial twin fusion (<= 6.5% Euclidean distance).
+
+    Priority:
+    1. Use configured non-zero `datum_offset` (from Stage 1A `site_parameters` / sheet datum).
+    2. Otherwise infer the dominant `DMD - Local` offset dynamically as the median `Decimal`
+       difference across nearby `(non-DMD, explicit-DMD)` pairs within 6.5% Euclidean distance
+       (and already-fused equation pairs) when >= 2 consistent pairs agree within `±0.05 m`.
+
+    Transfers `A_local.raw_elevation_m` onto `A_dmd.local_reference_m` and suppresses `A_local`
+    so only ONE unified anchor (`Local = DMD`) survives per physical excavation callout.
+    """
+    if len(detections) < 2:
+        return detections
+
+    dmd_indices = [i for i, d in enumerate(detections) if d.explicit_dmd]
+    local_indices = [i for i, d in enumerate(detections) if not d.explicit_dmd]
+    if not dmd_indices or not local_indices:
+        return detections
+
+    active_offset: Decimal | None = datum_offset if datum_offset != Decimal("0.00") else None
+    if active_offset is None:
+        inferred_diffs: list[Decimal] = []
+        for idx in dmd_indices:
+            d = detections[idx]
+            if d.local_reference_m is not None:
+                diff = quantize_m(d.raw_elevation_m - d.local_reference_m)
+                if abs(diff) >= Decimal("0.05"):
+                    inferred_diffs.append(diff)
+        for li in local_indices:
+            dl = detections[li]
+            for di in dmd_indices:
+                dd = detections[di]
+                if math.hypot(dl.x_ratio - dd.x_ratio, dl.y_ratio - dd.y_ratio) <= max_distance:
+                    diff = quantize_m(dd.raw_elevation_m - dl.raw_elevation_m)
+                    if abs(diff) >= Decimal("0.05"):
+                        inferred_diffs.append(diff)
+        active_offset = _infer_consensus_median_offset(
+            inferred_diffs,
+            agreement_tol=offset_tolerance,
+            min_consistent_pairs=2,
+        )
+
+    if active_offset is None or abs(active_offset) < Decimal("0.05"):
+        return detections
+
+    suppressed_locals: set[int] = set()
+    for li in local_indices:
+        dl = detections[li]
+        best_di = -1
+        best_dist = float("inf")
+        for di in dmd_indices:
+            dd = detections[di]
+            dist = math.hypot(dl.x_ratio - dd.x_ratio, dl.y_ratio - dd.y_ratio)
+            if dist > max_distance:
+                continue
+            projected_dmd = quantize_m(dl.raw_elevation_m + active_offset)
+            if abs(projected_dmd - dd.raw_elevation_m) <= offset_tolerance and dist < best_dist:
+                best_dist = dist
+                best_di = di
+        if best_di >= 0:
+            dd = detections[best_di]
+            if dd.local_reference_m is None:
+                dd.local_reference_m = quantize_m(dl.raw_elevation_m)
+            # Re-center fused anchor at geometric midpoint of the Local & DMD pair
+            dd.x_ratio = min(max((dl.x_ratio + dd.x_ratio) * 0.5, 0.01), 0.99)
+            dd.y_ratio = min(max((dl.y_ratio + dd.y_ratio) * 0.5, 0.01), 0.99)
+            suppressed_locals.add(li)
+
+    if not suppressed_locals:
+        return detections
+    return [d for idx, d in enumerate(detections) if idx not in suppressed_locals]
+
+
 def extract_universal_elevation_anchors(
     content: DrawingDocumentContent,
     plot_bgr: np.ndarray | None,
@@ -666,22 +767,36 @@ def extract_universal_elevation_anchors(
         if datum_status == DatumStatus.UNSPECIFIED_CHECK_OFFSET:
             warnings.append(datum_rule_summary)
 
+    # Spatial Local-vs-DMD twin suppression (<= 4.5% distance): fuse split pairs into ONE anchor
+    # while preserving the local elevation on `local_reference_m` for dual-datum display!
+    merged = _suppress_spatial_local_dmd_twins(merged, datum_offset=datum_offset)
+
     merged.sort(key=lambda d: (round(d.y_ratio, 3), round(d.x_ratio, 3)))
     explicit_dmd_values = {quantize_m(d.raw_elevation_m) for d in merged if d.explicit_dmd}
 
     anchors: list[ElevationAnchor] = []
     for idx, det in enumerate(merged, start=1):
-        raw_elev = quantize_m(det.raw_elevation_m)
+        parsed_val = quantize_m(det.raw_elevation_m)
         # Dual-datum consistency: split OCR tokens matching an explicit DMD level stay in DMD
         is_already_dmd = det.explicit_dmd or (
             len(explicit_dmd_values) >= 3
-            and any(abs(raw_elev - ev) <= Decimal("0.02") for ev in explicit_dmd_values)
+            and any(abs(parsed_val - ev) <= Decimal("0.02") for ev in explicit_dmd_values)
         )
-        if datum_offset != Decimal("0.00") and not is_already_dmd:
+        if is_already_dmd:
+            elev_dmd = parsed_val
+            if det.local_reference_m is not None and abs(elev_dmd - det.local_reference_m) >= Decimal("0.01"):
+                raw_elev = quantize_m(det.local_reference_m)
+                applied_offset = quantize_m(elev_dmd - raw_elev)
+            else:
+                raw_elev = elev_dmd
+                applied_offset = Decimal("0.00")
+        elif datum_offset != Decimal("0.00"):
+            raw_elev = parsed_val
             elev_dmd = apply_datum_offset(raw_elev, datum_offset)
-            applied_offset = datum_offset
+            applied_offset = quantize_m(elev_dmd - raw_elev)
         else:
-            elev_dmd = raw_elev
+            raw_elev = parsed_val
+            elev_dmd = parsed_val
             applied_offset = Decimal("0.00")
 
         anchors.append(
@@ -1370,13 +1485,27 @@ def group_zones_by_elevation(
     for idx, (canonical_dmd, _keys, group_readings) in enumerate(merged):
         level_id = f"Level {idx + 1:02d}"
         color_hex = CONDITION1_PALETTE[idx % len(CONDITION1_PALETTE)]
-        primary = group_readings[0]
+        # Prefer a reading that carries both local & DMD values so the whole bucket preserves dual-datum info
+        primary = next(
+            (
+                r
+                for r in group_readings
+                if abs(quantize_m(r.excavation_level_dmd) - quantize_m(r.raw_elevation_m)) >= Decimal("0.01")
+            ),
+            group_readings[0],
+        )
+        bucket_raw = quantize_m(primary.raw_elevation_m)
+        bucket_offset = (
+            quantize_m(canonical_dmd - bucket_raw)
+            if abs(canonical_dmd - bucket_raw) >= Decimal("0.01")
+            else quantize_m(primary.datum_offset_m)
+        )
         buckets.append(
             GroupedLevelBucket(
                 level_id=level_id,
                 excavation_level_dmd=canonical_dmd,
-                raw_elevation_m=quantize_m(primary.raw_elevation_m),
-                datum_offset_m=quantize_m(primary.datum_offset_m),
+                raw_elevation_m=bucket_raw,
+                datum_offset_m=bucket_offset,
                 color_hex=color_hex,
                 readings=group_readings,
             )
@@ -1529,14 +1658,25 @@ def run_condition1_box_first_pipeline(
                 for pt in r.box.points
             ]
 
+            zone_raw_elev = (
+                quantize_m(r.raw_elevation_m)
+                if abs(bucket.excavation_level_dmd - quantize_m(r.raw_elevation_m)) >= Decimal("0.01")
+                else bucket.raw_elevation_m
+            )
+            zone_offset = (
+                quantize_m(bucket.excavation_level_dmd - zone_raw_elev)
+                if abs(bucket.excavation_level_dmd - zone_raw_elev) >= Decimal("0.01")
+                else bucket.datum_offset_m
+            )
+
             zones.append(
                 PlotZone(
                     zone_id=zone_id,
                     level_id=bucket.level_id,
                     source_tag=r.source_tag[:120],
                     excavation_level_dmd=bucket.excavation_level_dmd,
-                    raw_elevation_m=r.raw_elevation_m,
-                    datum_offset_m=r.datum_offset_m,
+                    raw_elevation_m=zone_raw_elev,
+                    datum_offset_m=zone_offset,
                     detection_source=r.detection_source,
                     x_ratio=round(r.box.centroid.x, 4),
                     y_ratio=round(r.box.centroid.y, 4),

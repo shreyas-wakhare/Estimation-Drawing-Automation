@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 
 from shapely.geometry import Polygon as ShapelyPolygon, box as shapely_box
 
@@ -51,14 +52,55 @@ class _PillBox:
     zone_poly: ShapelyPolygon | None = None
 
 
+def format_dual_elevation_label(
+    level_id: str,
+    excavation_level_dmd: Decimal | str,
+    raw_elevation_m: Decimal | str | None = None,
+    *,
+    for_legend: bool = False,
+) -> str:
+    """Format unified dual-datum callout/legend label showing Local & DMD values together.
+
+    - Dual-datum (`raw_elevation_m != excavation_level_dmd` by >= 0.01 m):
+      - Pill:   `Level 01 / -5.50 = -0.97m DMD`
+      - Legend: `Level 01: -5.50 = -0.97 M DMD`
+    - Direct DMD (no distinct local datum offset):
+      - Pill:   `Level 01 / -0.97m DMD`
+      - Legend: `Level 01: -0.97 M DMD`
+    """
+    dmd = Decimal(str(excavation_level_dmd))
+    has_distinct_local = False
+    raw_dec: Decimal | None = None
+    if raw_elevation_m is not None:
+        try:
+            raw_dec = Decimal(str(raw_elevation_m))
+            has_distinct_local = abs(dmd - raw_dec) >= Decimal("0.01")
+        except Exception:  # noqa: BLE001
+            has_distinct_local = False
+
+    if for_legend:
+        if has_distinct_local and raw_dec is not None:
+            return f"{level_id}: {raw_dec:+.2f} = {dmd:+.2f} M DMD"
+        return f"{level_id}: {dmd:+.2f} M DMD"
+
+    if has_distinct_local and raw_dec is not None:
+        return f"{level_id} / {raw_dec:+.2f} = {dmd:+.2f}m DMD"
+    return f"{level_id} / {dmd:+.2f}m DMD"
+
+
 def estimate_pill_half_size(zone: PlotZone, compact: bool = False) -> tuple[float, float]:
-    """Estimate normalized `(half_w, half_h)` for a zone's callout pill (`Level XX / -X.XXm DMD`)."""
-    label_text = f"{zone.level_id} / {zone.excavation_level_dmd:+.2f}m DMD"
+    """Estimate normalized `(half_w, half_h)` for a zone's callout pill (single or dual-datum)."""
+    label_text = format_dual_elevation_label(
+        zone.level_id,
+        zone.excavation_level_dmd,
+        zone.raw_elevation_m,
+        for_legend=False,
+    )
     if compact:
-        full_w = min(max(len(label_text) * 0.0044 + 0.020, 0.095), 0.145)
+        full_w = min(max(len(label_text) * 0.0040 + 0.018, 0.095), 0.175)
         full_h = 0.021
     else:
-        full_w = min(max(len(label_text) * 0.0052 + 0.028, 0.115), 0.21)
+        full_w = min(max(len(label_text) * 0.0050 + 0.026, 0.115), 0.255)
         full_h = 0.028
     return full_w * 0.5, full_h * 0.5
 

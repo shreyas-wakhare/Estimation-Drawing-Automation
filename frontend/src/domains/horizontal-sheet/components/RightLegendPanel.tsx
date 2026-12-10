@@ -18,6 +18,25 @@ function formatDmd(value: string | null | undefined): string {
   return `${num >= 0 ? '+' : ''}${num.toFixed(2)} M DMD`
 }
 
+function formatDualLegendLabel(
+  levelId: string,
+  excavationLevelDmd: string,
+  rawElevationM: string | null | undefined,
+): string {
+  const dmdNum = Number.parseFloat(excavationLevelDmd)
+  const rawNum = rawElevationM != null ? Number.parseFloat(rawElevationM) : Number.NaN
+  if (
+    Number.isFinite(dmdNum) &&
+    Number.isFinite(rawNum) &&
+    Math.abs(dmdNum - rawNum) >= 0.01
+  ) {
+    const rawStr = `${rawNum >= 0 ? '+' : ''}${rawNum.toFixed(2)}`
+    const dmdStr = `${dmdNum >= 0 ? '+' : ''}${dmdNum.toFixed(2)}`
+    return `${levelId}: ${rawStr} = ${dmdStr} M DMD`
+  }
+  return `${levelId}: ${formatDmd(excavationLevelDmd)}`
+}
+
 export function RightLegendPanel({
   workspace,
   highlightedLevelId,
@@ -61,8 +80,19 @@ export function RightLegendPanel({
                     className="h-3 w-4 shrink-0 border border-slate-900/70"
                     style={{ backgroundColor: lvl.color_hex }}
                   />
-                  <span className="truncate font-mono text-[10px] font-bold text-slate-900">
-                    {lvl.level_id}: {formatDmd(lvl.excavation_level_dmd)}
+                  <span
+                    className="truncate font-mono text-[9.5px] font-bold text-slate-900"
+                    title={formatDualLegendLabel(
+                      lvl.level_id,
+                      lvl.excavation_level_dmd,
+                      lvl.raw_elevation_m,
+                    )}
+                  >
+                    {formatDualLegendLabel(
+                      lvl.level_id,
+                      lvl.excavation_level_dmd,
+                      lvl.raw_elevation_m,
+                    )}
                   </span>
                 </button>
               </li>

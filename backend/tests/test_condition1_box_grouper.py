@@ -1087,4 +1087,380 @@ def test_condition1_dwg_converter_bridge_and_missing_converter_advisory(
     assert len(ws2["zones"]) == 4
 
 
+def _build_split_dual_datum_dxf(tmp_path: Path) -> bytes:
+    """Create a DXF with 4 interior excavation boxes whose Local & DMD values are split
+    across separate CAD TEXT entities (horizontal 2-part, 3-part, and stacked spatial twins)."""
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6  # meters
+    msp = doc.modelspace()
+
+    # Outer unnumbered shoring wall (100m x 70m)
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 70), (0, 70)], close=True)
+
+    # Box 1 (Top-Left): Horizontal 2-entity split "-5.50" + "= -0.97 DMD" (dx = 3.2m = 0.032 <= 0.055)
+    msp.add_lwpolyline([(10, 40), (42, 40), (42, 62), (10, 62)], close=True)
+    msp.add_text("-5.50", dxfattribs={"height": 1.2}).set_placement((20.0, 51.0))
+    msp.add_text("= -0.97 DMD", dxfattribs={"height": 1.2}).set_placement((23.2, 51.0))
+
+    # Box 2 (Top-Right): Horizontal 2-entity split "-6.62" + "= -2.09 DMD"
+    msp.add_lwpolyline([(56, 40), (88, 40), (88, 62), (56, 62)], close=True)
+    msp.add_text("-6.62", dxfattribs={"height": 1.2}).set_placement((66.0, 51.0))
+    msp.add_text("= -2.09 DMD", dxfattribs={"height": 1.2}).set_placement((69.0, 51.0))
+
+    # Box 3 (Bottom-Left): Vertically stacked spatial twin "-7.50" above "-2.97 DMD" (dy = 1.8m = 0.0257 <= 0.045)
+    msp.add_lwpolyline([(10, 10), (42, 10), (42, 32), (10, 32)], close=True)
+    msp.add_text("-7.50", dxfattribs={"height": 1.2}).set_placement((22.0, 22.8))
+    msp.add_text("-2.97 DMD", dxfattribs={"height": 1.2}).set_placement((22.0, 21.0))
+
+    # Box 4 (Bottom-Right): Horizontal 3-entity split "-8.02" + "=" + "-3.49 DMD"
+    msp.add_lwpolyline([(56, 10), (88, 10), (88, 32), (56, 32)], close=True)
+    msp.add_text("-8.02", dxfattribs={"height": 1.2}).set_placement((64.0, 21.0))
+    msp.add_text("=", dxfattribs={"height": 1.2}).set_placement((67.0, 21.0))
+    msp.add_text("-3.49 DMD", dxfattribs={"height": 1.2}).set_placement((69.5, 21.0))
+
+    dxf_file = tmp_path / "split_dual_datum.dxf"
+    doc.saveas(str(dxf_file))
+    return dxf_file.read_bytes()
+
+
+def test_condition1_split_dual_datum_fusion_unified_levels_and_pdf_dual_labels(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Split `"-5.50"` + `"= -0.97 DMD"` CAD entities fuse into ONE level (never duplicate 2x levels),
+    preserve `raw_elevation_m = -5.50` & `excavation_level_dmd = -0.97`, render both values together
+    on callout pills & right-side Legend in exported A3 PDF, and have zero pill overlaps."""
+    from app.domains.drawing_extraction.callout_layout import format_dual_elevation_label
+
+    # 1. Verify dual-datum & single-datum formatter strings
+    assert (
+        format_dual_elevation_label("Level 01", Decimal("-0.97"), Decimal("-5.50"), for_legend=False)
+        == "Level 01 / -5.50 = -0.97m DMD"
+    )
+    assert (
+        format_dual_elevation_label("Level 01", Decimal("-0.97"), Decimal("-5.50"), for_legend=True)
+        == "Level 01: -5.50 = -0.97 M DMD"
+    )
+    assert (
+        format_dual_elevation_label("Level 01", Decimal("-0.97"), Decimal("-0.97"), for_legend=False)
+        == "Level 01 / -0.97m DMD"
+    )
+    assert (
+        format_dual_elevation_label("Level 01", Decimal("-0.97"), None, for_legend=True)
+        == "Level 01: -0.97 M DMD"
+    )
+
+    est_id = _create_estimation(isolated_client, "EST-2026-210")
+    dxf_bytes = _build_split_dual_datum_dxf(tmp_path)
+
+    # Even with DMD_DIRECT selected (datum_offset_m = 0.00), split pairs must fuse into 4 levels (NOT 8!)
+    save_resp = isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "2.00",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    assert save_resp.status_code == 200, save_resp.text
+
+    upload_resp = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("split_dual_datum.dxf", dxf_bytes, "application/dxf"))],
+    )
+    assert upload_resp.status_code == 201, upload_resp.text
+
+    extract_resp = isolated_client.post(f"/api/estimations/{est_id}/extract", json={})
+    assert extract_resp.status_code == 200, extract_resp.text
+    ws = extract_resp.json()
+
+    # 2. Exactly 4 unique levels & 4 zones (zero duplicates from LHS local vs RHS DMD!)
+    levels = ws["levels"]
+    assert len(levels) == 4
+    assert len(ws["zones"]) == 4
+
+    expected_pairs = [
+        ("Level 01", Decimal("-5.50"), Decimal("-0.97")),
+        ("Level 02", Decimal("-6.62"), Decimal("-2.09")),
+        ("Level 03", Decimal("-7.50"), Decimal("-2.97")),
+        ("Level 04", Decimal("-8.02"), Decimal("-3.49")),
+    ]
+    for lvl, (exp_id, exp_raw, exp_dmd) in zip(levels, expected_pairs, strict=True):
+        assert lvl["level_id"] == exp_id
+        assert Decimal(lvl["raw_elevation_m"]) == exp_raw
+        assert Decimal(lvl["excavation_level_dmd"]) == exp_dmd
+        assert Decimal(lvl["datum_offset_m"]) == Decimal("4.53")
+
+    # Zero callout overlaps & strict x <= 0.88 clamping for wider dual-value pills
+    zone_models = [PlotZone.model_validate(z) for z in ws["zones"]]
+    assert check_callout_overlaps(zone_models) == []
+    assert check_callout_bounds(zone_models) == []
+
+    # 3. Approve Stage 3 preserving raw_elevation_m -> Export A3 Landscape PDF & verify dual text
+    approve_resp = isolated_client.put(
+        f"/api/estimations/{est_id}/approve-levels",
+        json={
+            "natural_water_level_dmd": "2.00",
+            "levels": [
+                {
+                    "level_id": lvl["level_id"],
+                    "excavation_level_dmd": lvl["excavation_level_dmd"],
+                    "raw_elevation_m": lvl["raw_elevation_m"],
+                    "source_member_tag": lvl["source_member_tag"],
+                    "color_hex": lvl["color_hex"],
+                    "zone_ids": lvl["zone_ids"],
+                }
+                for lvl in levels
+            ],
+            "zone_reassignments": [],
+            "engineer_notes": [],
+        },
+    )
+    assert approve_resp.status_code == 200, approve_resp.text
+
+    pdf_resp = isolated_client.get(f"/api/estimations/{est_id}/export/pdf")
+    assert pdf_resp.status_code == 200
+    with pymupdf.open(stream=pdf_resp.content, filetype="pdf") as pdf_doc:
+        pdf_text = pdf_doc[0].get_text("text")
+
+    assert "Level 01 / -5.50 = -0.97m DMD" in pdf_text
+    assert "Level 01: -5.50 = -0.97 M DMD" in pdf_text
+    assert "Level 04 / -8.02 = -3.49m DMD" in pdf_text
+    assert "Level 04: -8.02 = -3.49 M DMD" in pdf_text
+
+
+def test_condition1_self_calibrating_arbitrary_offset_10_25_and_direct_dmd_zero_offset(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Prove 100% zero hardcoding across arbitrary datum offsets (+10.25 m, 0.00 m) and level counts (7, 5):
+    - Case A (+10.25 offset, 7 levels, split horizontal + stacked vertical + 5.2% 2D spatial twins)
+      self-calibrates +10.25 dynamically from >=2 consensus pairs -> 7 levels (never 14) with dual labels.
+    - Case B (0.00 direct DMD, 5 levels) -> 5 levels with single-value labels (no '=').
+    """
+    # --- Case A: Arbitrary +10.25 m offset across 7 levels ---
+    doc_a = ezdxf.new("R2018")
+    doc_a.header["$INSUNITS"] = 6
+    msp_a = doc_a.modelspace()
+    msp_a.add_lwpolyline([(0, 0), (140, 0), (140, 100), (0, 100)], close=True)
+
+    pairs_a = [
+        (Decimal("-12.00"), Decimal("-1.75"), (8, 56, 36, 90), "horiz"),
+        (Decimal("-12.80"), Decimal("-2.55"), (42, 56, 70, 90), "stacked"),
+        (Decimal("-13.60"), Decimal("-3.35"), (76, 56, 104, 90), "spatial_2d"),
+        (Decimal("-14.40"), Decimal("-4.15"), (110, 56, 134, 90), "horiz"),
+        (Decimal("-15.20"), Decimal("-4.95"), (12, 10, 48, 44), "stacked"),
+        (Decimal("-16.10"), Decimal("-5.85"), (54, 10, 90, 44), "spatial_2d"),
+        (Decimal("-17.25"), Decimal("-7.00"), (96, 10, 132, 44), "horiz"),
+    ]
+    for local_v, dmd_v, (x0, y0, x1, y1), mode in pairs_a:
+        msp_a.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True)
+        cx, cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+        if mode == "horiz":
+            msp_a.add_text(f"{local_v:.2f}", dxfattribs={"height": 1.2}).set_placement((cx - 4.0, cy))
+            msp_a.add_text(f"= {dmd_v:.2f} DMD", dxfattribs={"height": 1.2}).set_placement((cx + 1.0, cy))
+        elif mode == "stacked":
+            # Stacked vertically by 2.0m = 0.020 normalized (<= 0.025)
+            msp_a.add_text(f"{local_v:.2f}", dxfattribs={"height": 1.2}).set_placement((cx, cy + 1.0))
+            msp_a.add_text(f"= {dmd_v:.2f} DMD", dxfattribs={"height": 1.2}).set_placement((cx, cy - 1.0))
+        else:
+            # 2D spatial twin separated by dy=3.4m (0.034 > 0.025) & dx=4.0m (0.0286) -> hypot=4.44% <= 6.5%
+            # Exercises self-calibrating `_suppress_spatial_local_dmd_twins` directly!
+            msp_a.add_text(f"{local_v:.2f}", dxfattribs={"height": 1.2}).set_placement((cx - 2.0, cy + 1.7))
+            msp_a.add_text(f"{dmd_v:.2f} DMD", dxfattribs={"height": 1.2}).set_placement((cx + 2.0, cy - 1.7))
+
+    dxf_a_path = tmp_path / "offset_10_25_7_levels.dxf"
+    doc_a.saveas(str(dxf_a_path))
+
+    est_a = _create_estimation(isolated_client, "EST-2026-211")
+    isolated_client.put(
+        f"/api/estimations/{est_a}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.00",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_a}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("offset_10_25.dxf", dxf_a_path.read_bytes(), "application/dxf"))],
+    )
+    ws_a = isolated_client.post(f"/api/estimations/{est_a}/extract", json={}).json()
+    assert len(ws_a["levels"]) == 7  # Exact 7 levels (never 14!)
+    assert len(ws_a["zones"]) == 7
+    for lvl, (exp_local, exp_dmd, _box, _mode) in zip(ws_a["levels"], pairs_a, strict=True):
+        assert Decimal(lvl["raw_elevation_m"]) == exp_local
+        assert Decimal(lvl["excavation_level_dmd"]) == exp_dmd
+        assert Decimal(lvl["datum_offset_m"]) == Decimal("10.25")
+    zone_models_a = [PlotZone.model_validate(z) for z in ws_a["zones"]]
+    assert check_callout_overlaps(zone_models_a) == []
+    assert check_callout_bounds(zone_models_a) == []
+
+    isolated_client.put(
+        f"/api/estimations/{est_a}/approve-levels",
+        json={
+            "natural_water_level_dmd": "1.00",
+            "levels": [
+                {
+                    "level_id": lvl["level_id"],
+                    "excavation_level_dmd": lvl["excavation_level_dmd"],
+                    "raw_elevation_m": lvl["raw_elevation_m"],
+                    "source_member_tag": lvl["source_member_tag"],
+                    "color_hex": lvl["color_hex"],
+                    "zone_ids": lvl["zone_ids"],
+                }
+                for lvl in ws_a["levels"]
+            ],
+            "zone_reassignments": [],
+            "engineer_notes": [],
+        },
+    )
+    pdf_a = isolated_client.get(f"/api/estimations/{est_a}/export/pdf")
+    assert pdf_a.status_code == 200
+    with pymupdf.open(stream=pdf_a.content, filetype="pdf") as pdf_doc:
+        txt_a = pdf_doc[0].get_text("text")
+    assert "Level 01 / -12.00 = -1.75m DMD" in txt_a
+    assert "Level 01: -12.00 = -1.75 M DMD" in txt_a
+    assert "Level 07 / -17.25 = -7.00m DMD" in txt_a
+    assert "Level 07: -17.25 = -7.00 M DMD" in txt_a
+
+    # --- Case B: Direct DMD (0.00 offset) across 5 levels -> single-value labels (no '=') ---
+    doc_b = ezdxf.new("R2018")
+    doc_b.header["$INSUNITS"] = 6
+    msp_b = doc_b.modelspace()
+    msp_b.add_lwpolyline([(0, 0), (120, 0), (120, 80), (0, 80)], close=True)
+
+    dmd_only = [
+        (Decimal("-1.20"), (8, 45, 36, 72)),
+        (Decimal("-2.40"), (44, 45, 72, 72)),
+        (Decimal("-3.60"), (80, 45, 110, 72)),
+        (Decimal("-4.80"), (16, 10, 52, 36)),
+        (Decimal("-6.10"), (64, 10, 104, 36)),
+    ]
+    for dmd_v, (x0, y0, x1, y1) in dmd_only:
+        msp_b.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True)
+        msp_b.add_text(f"{dmd_v:.2f} DMD", dxfattribs={"height": 1.2}).set_placement(
+            ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+        )
+
+    dxf_b_path = tmp_path / "direct_dmd_5_levels.dxf"
+    doc_b.saveas(str(dxf_b_path))
+
+    est_b = _create_estimation(isolated_client, "EST-2026-212")
+    isolated_client.put(
+        f"/api/estimations/{est_b}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_b}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("direct_dmd.dxf", dxf_b_path.read_bytes(), "application/dxf"))],
+    )
+    ws_b = isolated_client.post(f"/api/estimations/{est_b}/extract", json={}).json()
+    assert len(ws_b["levels"]) == 5
+    assert len(ws_b["zones"]) == 5
+    for lvl, (exp_dmd, _box) in zip(ws_b["levels"], dmd_only, strict=True):
+        assert Decimal(lvl["raw_elevation_m"]) == exp_dmd
+        assert Decimal(lvl["excavation_level_dmd"]) == exp_dmd
+        assert Decimal(lvl["datum_offset_m"]) == Decimal("0.00")
+
+    isolated_client.put(
+        f"/api/estimations/{est_b}/approve-levels",
+        json={
+            "natural_water_level_dmd": "1.50",
+            "levels": [
+                {
+                    "level_id": lvl["level_id"],
+                    "excavation_level_dmd": lvl["excavation_level_dmd"],
+                    "raw_elevation_m": lvl["raw_elevation_m"],
+                    "source_member_tag": lvl["source_member_tag"],
+                    "color_hex": lvl["color_hex"],
+                    "zone_ids": lvl["zone_ids"],
+                }
+                for lvl in ws_b["levels"]
+            ],
+            "zone_reassignments": [],
+            "engineer_notes": [],
+        },
+    )
+    pdf_b = isolated_client.get(f"/api/estimations/{est_b}/export/pdf")
+    assert pdf_b.status_code == 200
+    with pymupdf.open(stream=pdf_b.content, filetype="pdf") as pdf_doc:
+        txt_b = pdf_doc[0].get_text("text")
+    assert "Level 01 / -1.20m DMD" in txt_b
+    assert "Level 01: -1.20 M DMD" in txt_b
+    assert "Level 01 / -1.20 =" not in txt_b
+
+
+def test_condition1_four_token_cad_block_attribs_chain_without_stealing_unit(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """AutoCAD INSERT blocks storing 4 separate ATTRIBs (`'-5.50'`, `'m='`, `'-0.97'`, `'DMD'`)
+    on one horizontal row must chain cleanly into ONE dual-datum level (never stealing `'DMD'`
+    onto the LHS local value or doubling the level count)."""
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 70), (0, 70)], close=True)
+
+    blk = doc.blocks.new(name="ELEV_CALLOUT_4TOK")
+    blk.add_attdef("LVL", insert=(0.0, 0.0), dxfattribs={"height": 1.0})
+    blk.add_attdef("CONN", insert=(1.1, 0.0), dxfattribs={"height": 1.0})
+    blk.add_attdef("DMDVAL", insert=(2.1, 0.0), dxfattribs={"height": 1.0})
+    blk.add_attdef("UNIT", insert=(3.3, 0.0), dxfattribs={"height": 1.0})
+
+    boxes = [
+        ((10, 40, 42, 62), "-5.50", "-0.97"),
+        ((56, 40, 88, 62), "-6.62", "-2.09"),
+        ((10, 10, 42, 32), "-9.42", "-4.89"),
+    ]
+    for (x0, y0, x1, y1), local_s, dmd_s in boxes:
+        msp.add_lwpolyline([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True)
+        ref = msp.add_blockref("ELEV_CALLOUT_4TOK", insert=((x0 + x1) * 0.5 - 1.5, (y0 + y1) * 0.5))
+        ref.add_auto_attribs({"LVL": local_s, "CONN": "m=", "DMDVAL": dmd_s, "UNIT": "DMD"})
+
+    dxf_path = tmp_path / "four_token_attribs.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-213")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "LOCAL_OFFSET",
+            "datum_offset_m": "4.53",
+            "datum_label": "Gate Level",
+            "gwt_dmd": "0.33",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("four_token_attribs.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    # Exact 3 unified levels (NOT 6!), every level preserving both local & DMD
+    assert len(ws["levels"]) == 3
+    assert len(ws["zones"]) == 3
+    assert [(Decimal(l["raw_elevation_m"]), Decimal(l["excavation_level_dmd"])) for l in ws["levels"]] == [
+        (Decimal("-5.50"), Decimal("-0.97")),
+        (Decimal("-6.62"), Decimal("-2.09")),
+        (Decimal("-9.42"), Decimal("-4.89")),
+    ]
+
+
+
+
+
 

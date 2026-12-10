@@ -562,8 +562,9 @@ def analyze_sheet_layout(source_path: Path) -> SheetLayoutAnalysis:
 
     clusters = _cluster_plot_geometry(geom_boxes, text_items, plot_x_limit=plot_x_limit)
 
-    # Case B: Plot-Only Diagram with no right-side notes and a single unified plot cluster
-    if not has_right_notes and len(clusters) <= 1:
+    # Case B: Plot-Only Diagram with no right-side notes and no detached section/detail clusters
+    has_section_clusters = any(sec_hits > 0 for _, _, _, sec_hits in clusters)
+    if not has_right_notes and (len(clusters) <= 1 or not has_section_clusters):
         return SheetLayoutAnalysis(
             has_right_side_notes=False,
             sheet_notes_text=None,

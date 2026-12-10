@@ -20,6 +20,7 @@ from reportlab.pdfgen.canvas import Canvas
 from app.core.config import LANDSCAPE_SHEET_GRID
 from app.domains.drawing_extraction.callout_layout import (
     compute_collision_free_labels,
+    format_dual_elevation_label,
     nearest_pill_edge_point,
 )
 from app.domains.sheet_export.stamp_injector import draw_dwex_stamp_in_box
@@ -162,13 +163,28 @@ def _draw_plot_canvas(
     # and compact 6.8pt / 13.5pt pills keep all 16–20 labels crisp and zero-overlap.)
     visible_callouts = [z for z in ordered_zones if z.show_callout]
     compact_pills = len(visible_callouts) > 8
-    pill_font_sz = 6.8 if compact_pills else 7.5
+    has_dual_pills = any(
+        z.raw_elevation_m is not None
+        and abs(z.excavation_level_dmd - z.raw_elevation_m) >= Decimal("0.01")
+        for z in visible_callouts
+    )
+    pill_font_sz = (
+        6.0 if (compact_pills and has_dual_pills)
+        else 6.8 if compact_pills
+        else 7.2 if has_dual_pills
+        else 7.5
+    )
     pill_h = 13.5 if compact_pills else 15.5
 
     for zone in visible_callouts:
         anchor_x = img_x + zone.label_anchor.x * img_w
         anchor_y = img_y + (1.0 - zone.label_anchor.y) * img_h
-        label_text = f"{zone.level_id} / {zone.excavation_level_dmd:+.2f}m DMD"
+        label_text = format_dual_elevation_label(
+            zone.level_id,
+            zone.excavation_level_dmd,
+            zone.raw_elevation_m,
+            for_legend=False,
+        )
 
         pdf.saveState()
         pdf.setFont("Helvetica-Bold", pill_font_sz)
@@ -341,6 +357,7 @@ def _draw_right_legend_and_title_block(
     font_sz = 7.5 if row_h >= 12.0 else 6.3 if row_h >= 9.0 else 5.4 if row_h >= 7.0 else 4.8
     swatch_sz = max(4.2, min(9.5, row_h - 2.2))
 
+    max_legend_text_w = max(panel_w - (20.0 + swatch_sz), 60.0)
     for idx, lvl in enumerate(levels):
         ry = list_top - idx * row_h - swatch_sz
         if ry < legend_bottom_y + 2.0:
@@ -350,9 +367,18 @@ def _draw_right_legend_and_title_block(
         pdf.setLineWidth(0.5)
         pdf.rect(panel_x + 7, ry, swatch_sz + 3.0, swatch_sz, stroke=1, fill=1)
 
+        entry_text = format_dual_elevation_label(
+            lvl.level_id,
+            lvl.excavation_level_dmd,
+            lvl.raw_elevation_m,
+            for_legend=True,
+        )
+        row_font_sz = font_sz
+        while row_font_sz > 4.4 and pdf.stringWidth(entry_text, "Helvetica-Bold", row_font_sz) > max_legend_text_w:
+            row_font_sz -= 0.3
+
         pdf.setFillColor(SLATE_900)
-        pdf.setFont("Helvetica-Bold", font_sz)
-        entry_text = f"{lvl.level_id}: {lvl.excavation_level_dmd:+.2f} M DMD"
+        pdf.setFont("Helvetica-Bold", row_font_sz)
         pdf.drawString(panel_x + 15 + swatch_sz, ry + 1.5, entry_text)
 
     if not levels:
