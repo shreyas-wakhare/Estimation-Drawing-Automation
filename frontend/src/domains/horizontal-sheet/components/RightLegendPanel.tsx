@@ -77,7 +77,7 @@ export function RightLegendPanel({
                   }`}
                 >
                   <span
-                    className="h-3 w-4 shrink-0 border border-slate-900/70"
+                    className="h-3 w-4 shrink-0 border border-[#111827]"
                     style={{ backgroundColor: lvl.color_hex }}
                   />
                   <span

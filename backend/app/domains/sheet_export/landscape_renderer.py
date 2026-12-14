@@ -27,12 +27,17 @@ from app.domains.sheet_export.stamp_injector import draw_dwex_stamp_in_box
 from app.schemas.canonical import EstimationWorkspace, PlotZone
 
 NAVY = HexColor("#0F2952")
+CHARCOAL_BORDER = HexColor("#111827")
 SLATE_900 = HexColor("#0F172A")
 SLATE_700 = HexColor("#334155")
 SLATE_500 = HexColor("#64748B")
 SLATE_300 = HexColor("#CBD5E1")
 SLATE_100 = HexColor("#F1F5F9")
 WHITE = HexColor("#FFFFFF")
+
+ZONE_FILL_ALPHA = 0.60
+ZONE_BORDER_WIDTH_PT = 1.2
+LEGEND_SWATCH_BORDER_WIDTH_PT = 0.8
 
 
 def _hex_to_rgb_color(hex_code: str, alpha: float = 1.0) -> Color:
@@ -137,7 +142,7 @@ def _draw_plot_canvas(
         force_recompute=False,
     )
 
-    # 1. Draw translucent colored zone fills (0.42 alpha) & crisp level-colored outlines
+    # 1. Draw crisp high-contrast zone fills (0.60 alpha) & 1.2pt dark charcoal (#111827) borders
     for zone in ordered_zones:
         if len(zone.points) < 3:
             continue
@@ -152,9 +157,10 @@ def _draw_plot_canvas(
         path.close()
 
         pdf.saveState()
-        pdf.setFillColor(_hex_to_rgb_color(zone.color_hex, alpha=0.42))
-        pdf.setStrokeColor(_hex_to_rgb_color(zone.color_hex, alpha=0.95))
-        pdf.setLineWidth(1.5)
+        pdf.setFillColor(_hex_to_rgb_color(zone.color_hex, alpha=ZONE_FILL_ALPHA))
+        pdf.setStrokeColor(CHARCOAL_BORDER)
+        pdf.setLineWidth(ZONE_BORDER_WIDTH_PT)
+        pdf.setLineJoin(1)
         pdf.drawPath(path, stroke=1, fill=1)
         pdf.restoreState()
 
@@ -362,9 +368,9 @@ def _draw_right_legend_and_title_block(
         ry = list_top - idx * row_h - swatch_sz
         if ry < legend_bottom_y + 2.0:
             break
-        pdf.setFillColor(_hex_to_rgb_color(lvl.color_hex, alpha=0.85))
-        pdf.setStrokeColor(SLATE_900)
-        pdf.setLineWidth(0.5)
+        pdf.setFillColor(_hex_to_rgb_color(lvl.color_hex, alpha=1.0))
+        pdf.setStrokeColor(CHARCOAL_BORDER)
+        pdf.setLineWidth(LEGEND_SWATCH_BORDER_WIDTH_PT)
         pdf.rect(panel_x + 7, ry, swatch_sz + 3.0, swatch_sz, stroke=1, fill=1)
 
         entry_text = format_dual_elevation_label(

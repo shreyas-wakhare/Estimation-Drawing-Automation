@@ -381,7 +381,14 @@ def _extract_dxf_layout_primitives(
         bh = ny1 - ny0
         area = bw * bh
 
-        if bw <= Decimal("0.015") and bh >= Decimal("0.55") and nx0 >= Decimal("0.68"):
+        lay_name = str(getattr(entity.dxf, "layer", "0") or "0").lower()
+        is_grid_or_dim = any(tok in lay_name for tok in ("grid", "axis", "dim", "center", "anchor"))
+        if (
+            not is_grid_or_dim
+            and bw <= Decimal("0.015")
+            and bh >= Decimal("0.55")
+            and nx0 >= Decimal("0.68")
+        ):
             vertical_dividers_x.append(nx0)
             continue
         if area > Decimal("0.92"):

@@ -42,6 +42,20 @@ function clamp01(val: number): number {
   return Math.min(Math.max(val, 0), 1)
 }
 
+function hexToRgba(hexCode: string, alpha: number): string {
+  const cleaned = hexCode.trim().replace(/^#/, '')
+  if (cleaned.length !== 6) {
+    return `rgba(37, 99, 235, ${alpha})`
+  }
+  const r = Number.parseInt(cleaned.slice(0, 2), 16)
+  const g = Number.parseInt(cleaned.slice(2, 4), 16)
+  const b = Number.parseInt(cleaned.slice(4, 6), 16)
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return `rgba(37, 99, 235, ${alpha})`
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
+}
+
 function formatSignedNumber(value: string): string {
   const parsed = Number.parseFloat(value)
   if (!Number.isFinite(parsed)) {
@@ -342,7 +356,7 @@ export function PlotColorCanvas({
             </Group>
           )}
 
-          {/* Color-Mapped Plot Zones (depth-sorted by z_index, 0.42 opacity) */}
+          {/* Color-Mapped Plot Zones (depth-sorted by z_index, 0.58 fill & crisp #111827 border) */}
           {orderedZones.map((zone) => {
             const flatPoints: number[] = []
             for (const pt of zone.points) {
@@ -354,20 +368,20 @@ export function PlotColorCanvas({
               highlightedLevelId !== null && zone.level_id === highlightedLevelId
 
             const fillOpacity = isSelected
-              ? 0.58
+              ? 0.74
               : isLevelHighlighted || isHovered
-                ? 0.52
-                : 0.42
+                ? 0.72
+                : 0.58
 
             return (
               <Line
                 key={zone.zone_id}
                 points={flatPoints}
                 closed
-                fill={zone.color_hex}
-                opacity={fillOpacity}
-                stroke={isSelected ? '#0F172A' : zone.color_hex}
-                strokeWidth={isSelected ? 2.6 / zoom : (isHovered ? 2.2 : 1.5) / zoom}
+                fill={hexToRgba(zone.color_hex, fillOpacity)}
+                stroke="#111827"
+                strokeWidth={isSelected ? 2.4 / zoom : (isHovered ? 2.0 : 1.6) / zoom}
+                lineJoin="round"
                 listening={!drawMode}
                 onClick={(e) => {
                   if (drawMode) {

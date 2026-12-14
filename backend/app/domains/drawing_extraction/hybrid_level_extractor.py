@@ -182,11 +182,52 @@ def _extract_lhs_local_elevation(cleaned: str, rhs_dmd: Decimal) -> Decimal | No
     return lhs_dec
 
 
+def _infer_pass2_consensus_offset(
+    row_merged: list[tuple[str, float, float, str]],
+    agreement_tol: Decimal = Decimal("0.05"),
+    min_consistent_pairs: int = 2,
+) -> Decimal | None:
+    """Self-calibrate dominant `DMD - Local` offset from Pass 1 complete dual-datum equations."""
+    diffs: list[Decimal] = []
+    for txt, _x, _y, _src in row_merged:
+        if "=" not in txt:
+            continue
+        parsed = parse_elevation_detections_from_string(
+            text=txt,
+            x_ratio=0.5,
+            y_ratio=0.5,
+            detection_source=DetectionSource.CAD_ENTITY.value,
+        )
+        for det in parsed:
+            if det.explicit_dmd and det.local_reference_m is not None:
+                diff = (det.raw_elevation_m - det.local_reference_m).quantize(
+                    TWO_DP, rounding=ROUND_HALF_UP
+                )
+                if abs(diff) >= Decimal("0.05"):
+                    diffs.append(diff)
+    if len(diffs) < min_consistent_pairs:
+        return None
+    best_cluster: list[Decimal] = []
+    for pivot in diffs:
+        cluster = [d for d in diffs if abs(d - pivot) <= agreement_tol]
+        if len(cluster) > len(best_cluster):
+            best_cluster = cluster
+    if len(best_cluster) < min_consistent_pairs:
+        return None
+    best_cluster.sort()
+    mid = len(best_cluster) // 2
+    if len(best_cluster) % 2 == 1:
+        return best_cluster[mid].quantize(TWO_DP, rounding=ROUND_HALF_UP)
+    return ((best_cluster[mid - 1] + best_cluster[mid]) / Decimal("2")).quantize(
+        TWO_DP, rounding=ROUND_HALF_UP
+    )
+
+
 def recombine_split_dual_datum_tokens(
     items: list[tuple[str, float, float, str]],
     max_dy: float = 0.025,
     max_dx: float = 0.065,
-    max_dist: float = 0.065,
+    max_dist: float = 0.048,
     row_max_dy: float = 0.012,
     row_step_dx: float = 0.055,
 ) -> list[tuple[str, float, float, str]]:
@@ -199,9 +240,11 @@ def recombine_split_dual_datum_tokens(
       `"-5.50 m= -0.97 DMD"` AND `["-0.97", "DMD"]` -> `"-0.97 DMD"` without ever merging
       unrelated adjacent pit numbers or letting an LHS token steal a bare `"DMD"` unit.
     - **Pass 2 (2D Proximity / Stacked Split-Equation Pairing):** Merges vertically stacked or
-      rotated pairs (`abs(dy) <= 0.025`, `abs(dx) <= 0.065`, `hypot <= 0.065`) where one token
+      rotated pairs (`abs(dy) <= 0.025`, `abs(dx) <= 0.065`, `hypot <= 0.048`) where one token
       is a standalone signed decimal and the companion contains BOTH a numeric elevation AND
-      `=` / `DMD`, recombining them at their geometric midpoint `(x, y)`.
+      `=` / `DMD`, recombining them at their geometric midpoint `(x, y)` while rejecting any
+      pairing whose `RHS - LHS` deviates from the sheet's self-calibrated consensus offset by
+      `> 0.05 m`.
     """
     if len(items) < 2:
         return list(items)
@@ -280,7 +323,8 @@ def recombine_split_dual_datum_tokens(
     if len(row_merged) < 2:
         return row_merged
 
-    # --- Pass 2: 2D Proximity / Stacked Split-Equation Pairing ---
+    # --- Pass 2: Offset-Consistent 2D Proximity / Stacked Split-Equation Pairing ---
+    consensus_offset = _infer_pass2_consensus_offset(row_merged)
     ordered = sorted(row_merged, key=lambda it: (round(it[2], 3), it[1]))
     used = [False] * len(ordered)
     combined: list[tuple[str, float, float, str]] = []
@@ -295,6 +339,7 @@ def recombine_split_dual_datum_tokens(
             and bool(_SPLIT_LHS_NUMERIC_RE.match(txt_a))
         )
         if can_be_lhs:
+            lhs_val = _parse_valid_elevation(re.sub(r"\s*m\.?$", "", txt_a.strip(), flags=re.IGNORECASE))
             best_j = -1
             best_dist = float("inf")
             for j, (txt_b, xb, yb, _src_b) in enumerate(ordered):
@@ -313,6 +358,18 @@ def recombine_split_dual_datum_tokens(
                     continue
                 if "=" in txt_b and not re.match(r"^(?:m\.?\s*)?=", txt_b, re.IGNORECASE):
                     continue
+                if consensus_offset is not None and lhs_val is not None:
+                    rhs_dets = parse_elevation_detections_from_string(
+                        text=txt_b,
+                        x_ratio=xb,
+                        y_ratio=yb,
+                        detection_source=DetectionSource.CAD_ENTITY.value,
+                    )
+                    if rhs_dets:
+                        rhs_val = rhs_dets[0].raw_elevation_m
+                        pair_diff = (rhs_val - lhs_val).quantize(TWO_DP, rounding=ROUND_HALF_UP)
+                        if abs(pair_diff - consensus_offset) > Decimal("0.05"):
+                            continue
                 if dist < best_dist:
                     best_dist = dist
                     best_j = j
@@ -575,6 +632,207 @@ def extract_dxf_expanded_block_detections(
             )
         )
     return detections
+
+
+@dataclass(frozen=True)
+class DxfPointerVector:
+    """Normalized `[0..1]` cropped-plot pointer vector from a CAD LEADER, MLEADER, or pointer LINE."""
+
+    tail_x: float
+    tail_y: float
+    tip_x: float
+    tip_y: float
+    source_kind: str  # "LEADER" | "MLEADER" | "POINTER_LINE"
+    directed: bool = True
+
+
+# Universal annotation/tag/callout layer pattern for standalone pointer LINE / 2-vertex LWPOLYLINE
+_POINTER_LAYER_RE = re.compile(
+    r"(?:^0$|tag|lvl|level|text|txt|anno|lead|callout|dim|note|label)",
+    re.IGNORECASE,
+)
+
+
+def extract_dxf_pointer_vectors(
+    cad_path: Path | None,
+    crop_box: PlotCropBox | None = None,
+) -> list[DxfPointerVector]:
+    """Extract CAD `LEADER`, `MLEADER`, and annotation pointer `LINE`/`LWPOLYLINE` vectors
+    in normalized `[0..1]` cropped-plot space (including expanded `INSERT` blocks).
+
+    - `LEADER`: `vertices[0]` is arrowhead tip, `vertices[-1]` is callout tail (`directed=True`).
+    - `MLEADER` / `MULTILEADER`: leader line `vertices[0]` is tip, `last_leader_point` (or landing) is tail (`directed=True`).
+    - Standalone `LINE` / 2-vertex `LWPOLYLINE` on annotation/tag/callout/0 layers with
+      normalized length in `[0.008, 0.14]` (`directed=False`, resolved by anchor proximity).
+    """
+    if cad_path is None or not cad_path.exists():
+        return []
+
+    import ezdxf
+    from ezdxf import bbox as ezdxf_bbox
+
+    active_path = cad_path
+    if cad_path.suffix.lower() == ".dwg":
+        conv = convert_dwg_to_working_dxf(cad_path)
+        if not conv.success or conv.working_dxf_path is None:
+            return []
+        active_path = conv.working_dxf_path
+    elif cad_path.suffix.lower() != ".dxf":
+        return []
+
+    try:
+        doc = ezdxf.readfile(str(active_path))
+        msp = doc.modelspace()
+    except Exception:  # noqa: BLE001
+        return []
+
+    ext = ezdxf_bbox.extents(msp, fast=True)
+    if not ext.has_data:
+        return []
+
+    min_x, max_x = float(ext.extmin.x), float(ext.extmax.x)
+    min_y, max_y = float(ext.extmin.y), float(ext.extmax.y)
+    span_x = max(max_x - min_x, 1e-6)
+    span_y = max(max_y - min_y, 1e-6)
+    active_crop = crop_box or PlotCropBox()
+    c_span_x = max(active_crop.x_max - active_crop.x_min, 1e-6)
+    c_span_y = max(active_crop.y_max - active_crop.y_min, 1e-6)
+
+    def _world_to_crop_norm(wx: float, wy: float) -> tuple[float, float]:
+        fx = (wx - min_x) / span_x
+        fy = 1.0 - (wy - min_y) / span_y
+        return (
+            (fx - active_crop.x_min) / c_span_x,
+            (fy - active_crop.y_min) / c_span_y,
+        )
+
+    def _in_extended_viewport(x: float, y: float) -> bool:
+        return -0.10 <= x <= 1.10 and -0.10 <= y <= 1.10
+
+    pointers: list[DxfPointerVector] = []
+    for entity in iter_expanded_dxf_entities(msp):
+        kind = entity.dxftype()
+        if kind == "LEADER":
+            try:
+                verts = [(float(v[0]), float(v[1])) for v in entity.vertices]
+            except Exception:  # noqa: BLE001
+                continue
+            if len(verts) < 2:
+                continue
+            tip_x, tip_y = _world_to_crop_norm(verts[0][0], verts[0][1])
+            tail_x, tail_y = _world_to_crop_norm(verts[-1][0], verts[-1][1])
+            if not (_in_extended_viewport(tip_x, tip_y) or _in_extended_viewport(tail_x, tail_y)):
+                continue
+            seg_len = math.hypot(tip_x - tail_x, tip_y - tail_y)
+            if 0.006 <= seg_len <= 0.25:
+                pointers.append(
+                    DxfPointerVector(
+                        tail_x=tail_x,
+                        tail_y=tail_y,
+                        tip_x=tip_x,
+                        tip_y=tip_y,
+                        source_kind="LEADER",
+                        directed=True,
+                    )
+                )
+        elif kind in {"MLEADER", "MULTILEADER"}:
+            ctx = getattr(entity, "context", None)
+            if ctx is None or not hasattr(ctx, "leaders"):
+                continue
+            # Optional fallback text/block landing point if leader line has only 1 vertex
+            fallback_landing: tuple[float, float] | None = None
+            mtext_ctx = getattr(ctx, "mtext", None)
+            if mtext_ctx is not None and getattr(mtext_ctx, "insert", None) is not None:
+                ins = mtext_ctx.insert
+                fallback_landing = (float(ins[0]), float(ins[1]))
+            elif getattr(ctx, "block", None) is not None and getattr(ctx.block, "base_point", None) is not None:
+                bp = ctx.block.base_point
+                fallback_landing = (float(bp[0]), float(bp[1]))
+
+            for ld in getattr(ctx, "leaders", []):
+                last_pt = getattr(ld, "last_leader_point", None)
+                tail_w = (float(last_pt[0]), float(last_pt[1])) if last_pt is not None else fallback_landing
+                for ln in getattr(ld, "lines", []):
+                    raw_vs = list(getattr(ln, "vertices", []))
+                    if not raw_vs:
+                        continue
+                    tip_w = (float(raw_vs[0][0]), float(raw_vs[0][1]))
+                    eff_tail_w = tail_w if tail_w is not None else (
+                        (float(raw_vs[-1][0]), float(raw_vs[-1][1])) if len(raw_vs) >= 2 else None
+                    )
+                    if eff_tail_w is None:
+                        continue
+                    tip_x, tip_y = _world_to_crop_norm(tip_w[0], tip_w[1])
+                    tail_x, tail_y = _world_to_crop_norm(eff_tail_w[0], eff_tail_w[1])
+                    if not (_in_extended_viewport(tip_x, tip_y) or _in_extended_viewport(tail_x, tail_y)):
+                        continue
+                    seg_len = math.hypot(tip_x - tail_x, tip_y - tail_y)
+                    if 0.006 <= seg_len <= 0.25:
+                        pointers.append(
+                            DxfPointerVector(
+                                tail_x=tail_x,
+                                tail_y=tail_y,
+                                tip_x=tip_x,
+                                tip_y=tip_y,
+                                source_kind="MLEADER",
+                                directed=True,
+                            )
+                        )
+        elif kind == "LINE":
+            layer = str(getattr(entity.dxf, "layer", "0") or "0").strip()
+            if not _POINTER_LAYER_RE.search(layer):
+                continue
+            x1, y1 = _world_to_crop_norm(float(entity.dxf.start.x), float(entity.dxf.start.y))
+            x2, y2 = _world_to_crop_norm(float(entity.dxf.end.x), float(entity.dxf.end.y))
+            if not (_in_extended_viewport(x1, y1) or _in_extended_viewport(x2, y2)):
+                continue
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            if 0.008 <= seg_len <= 0.14:
+                pointers.append(
+                    DxfPointerVector(
+                        tail_x=x1,
+                        tail_y=y1,
+                        tip_x=x2,
+                        tip_y=y2,
+                        source_kind="POINTER_LINE",
+                        directed=False,
+                    )
+                )
+        elif kind == "LWPOLYLINE":
+            layer = str(getattr(entity.dxf, "layer", "0") or "0").strip()
+            if not _POINTER_LAYER_RE.search(layer) or bool(getattr(entity, "closed", False)):
+                continue
+            pts = [(float(p[0]), float(p[1])) for p in entity.get_points("xy")]
+            if not (2 <= len(pts) <= 4):
+                continue
+            norm_pts = [_world_to_crop_norm(px, py) for px, py in pts]
+            x1, y1 = norm_pts[0]
+            x2, y2 = norm_pts[-1]
+            if not (_in_extended_viewport(x1, y1) or _in_extended_viewport(x2, y2)):
+                continue
+            chord_len = math.hypot(x2 - x1, y2 - y1)
+            if chord_len < 0.006:
+                continue
+            total_path_len = sum(
+                math.hypot(
+                    norm_pts[i + 1][0] - norm_pts[i][0],
+                    norm_pts[i + 1][1] - norm_pts[i][1],
+                )
+                for i in range(len(norm_pts) - 1)
+            )
+            if 0.008 <= total_path_len <= 0.22:
+                pointers.append(
+                    DxfPointerVector(
+                        tail_x=x1,
+                        tail_y=y1,
+                        tip_x=x2,
+                        tip_y=y2,
+                        source_kind="POINTER_LINE",
+                        directed=False,
+                    )
+                )
+
+    return pointers
 
 
 def extract_layer1_cad_and_pdf_detections(

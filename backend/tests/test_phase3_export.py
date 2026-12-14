@@ -343,3 +343,102 @@ def test_summary_and_excel_boq_export_accuracy(isolated_client: TestClient) -> N
 
     ws2 = wb["Zone-by-Zone Schedule"]
     assert ws2.max_row >= 5  # Header rows + 2 detected zones
+
+
+def test_step2_high_contrast_engineering_palette_and_pdf_crisp_polygon_rendering(
+    isolated_client: TestClient,
+) -> None:
+    """Step 2 verification:
+    - `ENGINEERING_PALETTE` provides 24 unique high-contrast solid hex colors (no pale pastels,
+      strong adjacent RGB separation, deterministic index assignment).
+    - Exported A3 Landscape PDF renders every `PlotZone` with `0.60` fill alpha + crisp `1.2pt`
+      `#111827` charcoal border and every legend swatch at solid `1.0` opacity + `0.8pt` `#111827`
+      border matching `level.color_hex` 1:1.
+    """
+    import math
+    import re
+
+    from app.domains.level_verification.color_assigner import (
+        ENGINEERING_PALETTE,
+        assign_level_color,
+    )
+    from app.domains.sheet_export.landscape_renderer import (
+        LEGEND_SWATCH_BORDER_WIDTH_PT,
+        ZONE_BORDER_WIDTH_PT,
+        ZONE_FILL_ALPHA,
+    )
+
+    # 1. Verify 24 unique valid hex codes with bold contrast (zero washed-out pale pastels)
+    assert len(ENGINEERING_PALETTE) == 24
+    assert len({c.upper() for c in ENGINEERING_PALETTE}) == 24
+
+    def _hex_to_rgb(h: str) -> tuple[int, int, int]:
+        assert re.fullmatch(r"#[0-9A-Fa-f]{6}", h), f"Invalid hex: {h}"
+        return int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)
+
+    rgb_list = [_hex_to_rgb(c) for c in ENGINEERING_PALETTE]
+    for c, (r, g, b) in zip(ENGINEERING_PALETTE, rgb_list, strict=True):
+        # Reject pale/washed-out pastels (require meaningful saturation & dark/mid luminance)
+        max_c, min_c = max(r, g, b), min(r, g, b)
+        assert (max_c - min_c) >= 85, f"Color {c} lacks sufficient saturation for engineering plots"
+        rel_luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0
+        assert rel_luma <= 0.72, f"Color {c} is too pale for white paper contrast (luma={rel_luma:.2f})"
+
+    # Adjacent palette entries must maintain high visual separation (RGB Euclidean distance >= 75)
+    for i in range(len(rgb_list) - 1):
+        r1, g1, b1 = rgb_list[i]
+        r2, g2, b2 = rgb_list[i + 1]
+        dist = math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2)
+        assert dist >= 75.0, (
+            f"Adjacent palette entries {ENGINEERING_PALETTE[i]} & {ENGINEERING_PALETTE[i + 1]} "
+            f"have low contrast separation ({dist:.1f})"
+        )
+
+    assert assign_level_color(0) == ENGINEERING_PALETTE[0]
+    assert assign_level_color(24) == ENGINEERING_PALETTE[0]
+
+    # 2. Verify exported A3 Landscape PDF polygon fill alpha (0.60), 1.2pt #111827 border,
+    #    and solid 1.0 legend swatch parity matching level.color_hex
+    est_id, approved_ws = _setup_approved_estimation(isolated_client)
+    pdf_resp = isolated_client.get(f"/api/estimations/{est_id}/export/pdf")
+    assert pdf_resp.status_code == 200
+
+    charcoal_rgb = (17 / 255.0, 24 / 255.0, 39 / 255.0)
+    with pymupdf.open(stream=pdf_resp.content, filetype="pdf") as pdf_doc:
+        drawings = pdf_doc[0].get_drawings()
+
+    zone_paths = [
+        d
+        for d in drawings
+        if d.get("width") is not None
+        and abs(d["width"] - ZONE_BORDER_WIDTH_PT) < 0.05
+        and d.get("fill_opacity") is not None
+        and abs(d["fill_opacity"] - ZONE_FILL_ALPHA) < 0.02
+        and d.get("color") is not None
+        and all(abs(a - b) < 0.02 for a, b in zip(d["color"], charcoal_rgb))
+    ]
+    assert len(zone_paths) == len(approved_ws["zones"])
+
+    legend_swatches = [
+        d
+        for d in drawings
+        if d.get("width") is not None
+        and abs(d["width"] - LEGEND_SWATCH_BORDER_WIDTH_PT) < 0.05
+        and d.get("fill_opacity") is not None
+        and abs(d["fill_opacity"] - 1.0) < 0.02
+        and d.get("color") is not None
+        and all(abs(a - b) < 0.02 for a, b in zip(d["color"], charcoal_rgb))
+    ]
+    assert len(legend_swatches) == len(approved_ws["levels"])
+
+    # Exact RGB swatch parity between rendered legend swatches and workspace level.color_hex
+    expected_level_rgbs = {
+        tuple(round(c / 255.0, 2) for c in _hex_to_rgb(lvl["color_hex"]))
+        for lvl in approved_ws["levels"]
+    }
+    rendered_swatch_rgbs = {
+        tuple(round(float(v), 2) for v in d["fill"])
+        for d in legend_swatches
+        if d.get("fill") is not None
+    }
+    assert rendered_swatch_rgbs == expected_level_rgbs

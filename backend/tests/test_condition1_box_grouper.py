@@ -287,6 +287,7 @@ def test_condition1_six_interior_boxes_grouping_color_assignment_and_anchor_excl
     assert check_callout_bounds(zone_models) == []
 
 
+
 def _draw_dashed_polygon(
     page: pymupdf.Page,
     vertices: list[tuple[float, float]],
@@ -906,6 +907,7 @@ def test_universal_monochrome_bw_scan_14_levels_luminance_flattening(
     assert check_callout_bounds(zone_models) == []
 
 
+
 def _build_dxf_with_insert_blocks_and_attribs(tmp_path: Path) -> bytes:
     """Create a DXF where footing polygons (`LWPOLYLINE`) & elevations (`TEXT`/`MTEXT`/`ATTRIB`)
     live inside AutoCAD Block Definitions (`INSERT`) including rotated & multi-instance blocks."""
@@ -1198,6 +1200,7 @@ def test_condition1_split_dual_datum_fusion_unified_levels_and_pdf_dual_labels(
     assert check_callout_overlaps(zone_models) == []
     assert check_callout_bounds(zone_models) == []
 
+
     # 3. Approve Stage 3 preserving raw_elevation_m -> Export A3 Landscape PDF & verify dual text
     approve_resp = isolated_client.put(
         f"/api/estimations/{est_id}/approve-levels",
@@ -1458,6 +1461,1335 @@ def test_condition1_four_token_cad_block_attribs_chain_without_stealing_unit(
         (Decimal("-6.62"), Decimal("-2.09")),
         (Decimal("-9.42"), Decimal("-4.89")),
     ]
+
+
+def test_plan1_cad_layer_hygiene_shoring_hull_clipping_and_white_corridors(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Plan 1 verification:
+    - Non-structural CAD layers (`GRID`, `DIM`, `HATCH`, `DEEPWELL`, `ANCHOR`, `CENTER` linetype)
+      are excluded from polygon geometry while `S-SECANT` pile wall & `TEXT` remain intact.
+    - Exterior tie-back anchor triangles outside the shoring perimeter are completely eliminated
+      via shoring interior hull hard clipping.
+    - Unnumbered closed corridor between numbered bays stays strictly white (uncolored).
+    """
+    import math
+    from shapely.geometry import Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.vector_polygonizer import (
+        _is_structural_boundary_entity,
+        extract_vector_stage_only,
+    )
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-EXCAVATION", "GRID", "DIM", "HATCH", "DEEPWELL", "TIEBACK_ANCHOR"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    if "CENTER" not in doc.linetypes:
+        doc.linetypes.add("CENTER", pattern=[1.0, 0.5, -0.25, 0.25, -0.25])
+    msp = doc.modelspace()
+
+    # 1. Closed shoring perimeter (18..82 x 14..58) framed by tangent S-SECANT pile circles
+    wall_coords = [(18, 14), (82, 14), (82, 58), (18, 58)]
+    msp.add_lwpolyline(wall_coords, close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(18, 83, 4):
+        msp.add_circle((x, 14), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 58), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(18, 55, 4):
+        msp.add_circle((18, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((82, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 2. Noisy CAD layers that MUST be filtered out of geometry:
+    #    - Exterior tie-back anchor triangles sticking far outside the shoring wall (x = 2..18, 82..98)
+    for y in (20, 34, 48):
+        msp.add_lwpolyline([(2, y), (18, y - 3), (18, y + 3)], close=True, dxfattribs={"layer": "TIEBACK_ANCHOR"})
+        msp.add_lwpolyline([(82, y - 3), (98, y), (82, y + 3)], close=True, dxfattribs={"layer": "TIEBACK_ANCHOR"})
+    #    - Crossing GRID, DIM, HATCH, DEEPWELL, and CENTER-linetype lines cutting across interior bays
+    for gx in (26, 36, 50, 64, 70):
+        msp.add_line((gx, 4), (gx, 66), dxfattribs={"layer": "GRID"})
+    for gy in (24, 36, 48):
+        msp.add_line((8, gy), (92, gy), dxfattribs={"layer": "DIM"})
+    msp.add_lwpolyline([(22, 18), (78, 18), (78, 54), (22, 54)], close=True, dxfattribs={"layer": "HATCH"})
+    msp.add_circle((50, 36), 1.5, dxfattribs={"layer": "DEEPWELL"})
+    msp.add_line((20, 20), (80, 52), dxfattribs={"layer": "PA-EXCAVATION", "linetype": "CENTER"})
+
+    # 3. Two numbered structural excavation bays separated by an UNNUMBERED white corridor (42..58)
+    msp.add_lwpolyline([(21, 18), (42, 18), (42, 54), (21, 54)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-1.50 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((30, 36))
+
+    # Unnumbered closed corridor in the middle (42..58 x 18..54) -> MUST stay pure white!
+    msp.add_lwpolyline([(42, 18), (58, 18), (58, 54), (42, 54)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+
+    msp.add_lwpolyline([(58, 18), (79, 18), (79, 54), (58, 54)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-3.80 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((67, 36))
+
+    dxf_path = tmp_path / "plan1_noisy_layers.dxf"
+    doc.saveas(str(dxf_path))
+
+    # Unit check on `_is_structural_boundary_entity`
+    sample_secant = next(e for e in msp if e.dxftype() == "CIRCLE" and e.dxf.layer == "S-SECANT")
+    sample_grid = next(e for e in msp if e.dxftype() == "LINE" and e.dxf.layer == "GRID")
+    sample_center = next(e for e in msp if e.dxftype() == "LINE" and e.dxf.linetype == "CENTER")
+    sample_anchor = next(e for e in msp if e.dxf.layer == "TIEBACK_ANCHOR")
+    assert _is_structural_boundary_entity(sample_secant) is True
+    assert _is_structural_boundary_entity(sample_grid) is False
+    assert _is_structural_boundary_entity(sample_center) is False
+    assert _is_structural_boundary_entity(sample_anchor) is False
+
+    # Verify vector stage reconstructs shoring hull cleanly without tie-back anchors
+    vec_stage = extract_vector_stage_only(dxf_path, crop_box=None)
+    assert vec_stage.shoring_pile_hull is not None
+
+    # End-to-end Condition 1 extraction
+    est_id = _create_estimation(isolated_client, "EST-2026-214")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("plan1_noisy_layers.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    # Exactly 2 numbered levels & 2 zones (unnumbered middle corridor stays white, zero anchor triangles!)
+    assert len(ws["levels"]) == 2
+    assert len(ws["zones"]) == 2
+    assert [Decimal(l["excavation_level_dmd"]) for l in ws["levels"]] == [
+        Decimal("-1.50"),
+        Decimal("-3.80"),
+    ]
+
+    # Verify zero protrusion outside shoring perimeter in the active crop frame
+    # and high compactness (no thin grid/anchor slivers)
+    from app.schemas.canonical import PlotCropBox
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+    hull = extract_vector_stage_only(dxf_path, crop_box=active_crop).shoring_pile_hull
+    assert hull is not None
+    for z in ws["zones"]:
+        zpoly = ShapelyPolygon([(p["x"], p["y"]) for p in z["points"]]).buffer(0)
+        assert zpoly.difference(hull.buffer(0.01)).area < 1e-4
+        compactness = (4.0 * math.pi * zpoly.area) / max(zpoly.length ** 2, 1e-12)
+        assert compactness >= 0.045
+
+
+def test_plan2_planar_face_partitioning_l_shaped_slab_and_stepped_strip(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Plan 2A verification:
+    Open shared CAD step/drop lines touching the shoring perimeter partition the interior via
+    `_partition_shoring_interior_faces` into exact edge-to-edge planar faces:
+    - Continuous L-shaped raft slab fills edge-to-edge (non-rectangular L-shape, NOT a tiny fallback box).
+    - Stepped excavation strip bounded by shared step lines + shoring wall fills edge-to-edge.
+    - Unnumbered corner void stays strictly white (uncolored).
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.vector_polygonizer import (
+        extract_vector_stage_only,
+        merge_raster_contours_into_candidates,
+    )
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6  # meters
+    for lay in ("S-SECANT", "PA-STEP", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    # 1. Outer shoring perimeter (10..90 x 10..66) inside a 100x76 site sheet, framed by S-SECANT piles
+    #    Note: NO pre-closed sub-polygons are drawn! Only OPEN shared step LINE segments!
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 2. Open shared step lines partitioning interior into:
+    #    - Upper-right stepped strip: x in [52, 90], y in [36, 66] (area = 38 * 30 = 1140 m2)
+    #    - Bottom-left unnumbered void: x in [10, 32], y in [10, 28] (area = 22 * 18 = 396 m2 -> MUST stay white)
+    #    - Continuous L/C-shaped outer raft slab: remainder of 80x56 = 4480 - 1140 - 396 = 2944 m2
+    #      Notice step lines stop 0.6m short of shoring wall to verify shoring-wall closure snap!
+    msp.add_line((52, 36), (89.4, 36), dxfattribs={"layer": "PA-STEP"})
+    msp.add_line((52, 36), (52, 65.4), dxfattribs={"layer": "PA-STEP"})
+    msp.add_line((10.6, 28), (32, 28), dxfattribs={"layer": "PA-STEP"})
+    msp.add_line((32, 10.6), (32, 28), dxfattribs={"layer": "PA-STEP"})
+
+    # Place elevation callouts inside the L-shaped slab and the stepped strip (none in bottom-left void)
+    msp.add_text("-1.20 DMD", dxfattribs={"layer": "TEXT", "height": 1.4}).set_placement((28, 48))
+    msp.add_text("-2.60 DMD", dxfattribs={"layer": "TEXT", "height": 1.4}).set_placement((70, 50))
+
+    dxf_path = tmp_path / "plan2_planar_faces.dxf"
+    doc.saveas(str(dxf_path))
+
+    # Direct unit verification of `_partition_shoring_interior_faces`
+    vec_stage = extract_vector_stage_only(dxf_path, crop_box=None)
+    merged_stage = merge_raster_contours_into_candidates(vec_stage, plot_bgr=None)
+    assert merged_stage.planar_faces_count >= 3
+
+    # End-to-end API pipeline
+    est_id = _create_estimation(isolated_client, "EST-2026-215")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("plan2_planar_faces.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 2
+    assert len(ws["zones"]) == 2  # Unnumbered bottom-left void stays strictly white!
+    assert [Decimal(l["excavation_level_dmd"]) for l in ws["levels"]] == [
+        Decimal("-1.20"),
+        Decimal("-2.60"),
+    ]
+
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    l_raft = zones_by_dmd[Decimal("-1.20")]
+    step_strip = zones_by_dmd[Decimal("-2.60")]
+
+    l_poly = ShapelyPolygon([(p["x"], p["y"]) for p in l_raft["points"]])
+    s_poly = ShapelyPolygon([(p["x"], p["y"]) for p in step_strip["points"]])
+    assert l_poly.is_valid and s_poly.is_valid
+
+    # L-shaped slab must NOT collapse to a tiny fallback rectangle:
+    # It must be non-convex (solidity < 0.90) and significantly larger than the stepped strip (> 1.8x)
+    l_solidity = float(l_poly.area) / max(float(l_poly.convex_hull.area), 1e-9)
+    assert l_solidity < 0.90, f"Expected non-rectangular L-shaped face, got solidity={l_solidity:.3f}"
+    assert float(l_poly.area) > float(s_poly.area) * 1.8
+
+    # Mutually disjoint planar faces (zero overlap) & unnumbered bottom-left void untouched
+    inter_iou = float(l_poly.intersection(s_poly).area) / max(float(l_poly.union(s_poly).area), 1e-9)
+    assert inter_iou < 0.02
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+    # Map bottom-left unnumbered void center (21, 19) into crop frame -> neither zone may contain it
+    fx = (21.0 - 0.0) / 100.0
+    fy = 1.0 - (19.0 - 0.0) / 76.0
+    vx = (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6)
+    vy = (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6)
+    void_pt = ShapelyPoint(vx, vy)
+    assert not l_poly.contains(void_pt)
+    assert not s_poly.contains(void_pt)
+
+    zone_models = [PlotZone.model_validate(z) for z in ws["zones"]]
+    assert check_callout_overlaps(zone_models) == []
+    assert check_callout_bounds(zone_models) == []
+
+
+
+def test_plan2_cad_leader_and_pointer_line_snapping_into_narrow_pit(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Plan 2B verification:
+    Exterior elevation callouts (`-4.89 DMD` via CAD `LEADER`, `-3.59 DMD` via annotation pointer
+    `LINE`) placed outside the shoring perimeter snap to their arrowhead tips inside narrow target
+    pits while keeping the adjacent unnumbered corridor strictly white.
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.hybrid_level_extractor import extract_dxf_pointer_vectors
+    from app.domains.drawing_extraction.vector_polygonizer import extract_vector_stage_only
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6  # meters
+    for lay in ("S-SECANT", "PA-EXCAVATION", "36-TAGLVL", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    # 1. Shoring perimeter (12..78 x 12..62) inside a 100x74 site sheet, framed by S-SECANT piles
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 74), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(12, 12), (78, 12), (78, 62), (12, 62)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(12, 79, 4):
+        msp.add_circle((x, 12), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 62), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(16, 59, 4):
+        msp.add_circle((12, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((78, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 2. Main interior slab (14..46 x 15..59) with direct internal label "-1.50 DMD"
+    msp.add_lwpolyline([(14, 15), (46, 15), (46, 59), (14, 59)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-1.50 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((28, 37))
+
+    # 3. Unnumbered middle corridor (46..64 x 15..59) -> MUST remain strictly white!
+    msp.add_lwpolyline([(46, 15), (64, 15), (64, 59), (46, 59)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+
+    # 4. Narrow deep lift pit (64..76 x 15..34) with NO interior text:
+    #    "-4.89 DMD" is placed OUTSIDE the shoring wall at (81.5, 24) with a CAD LEADER pointing into (71, 24)!
+    msp.add_lwpolyline([(64, 15), (76, 15), (76, 34), (64, 34)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-4.89 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((81.5, 24))
+    # AutoCAD LEADER convention: vertices[0] = arrowhead tip inside pit, vertices[-1] = callout tail
+    msp.add_leader([(71, 24), (79, 24), (80.8, 24)], dxfattribs={"layer": "36-TAGLVL"})
+
+    # 5. Narrow sump pit (64..76 x 40..59) with NO interior text:
+    #    "-3.59 DMD" is placed OUTSIDE the shoring wall at (81.5, 50) with a standalone pointer LINE on 36-TAGLVL
+    msp.add_lwpolyline([(64, 40), (76, 40), (76, 59), (64, 59)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-3.59 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((81.5, 50))
+    msp.add_line((80.8, 50), (71, 50), dxfattribs={"layer": "36-TAGLVL"})
+
+    dxf_path = tmp_path / "plan2_leader_snapping.dxf"
+    doc.saveas(str(dxf_path))
+
+    # Direct verification of `extract_dxf_pointer_vectors`
+    ptrs = extract_dxf_pointer_vectors(dxf_path, crop_box=None)
+    assert any(p.source_kind == "LEADER" and p.directed for p in ptrs)
+    assert any(p.source_kind == "POINTER_LINE" and not p.directed for p in ptrs)
+
+    # End-to-end API pipeline
+    est_id = _create_estimation(isolated_client, "EST-2026-216")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("plan2_leader_snapping.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    # Exact 3 levels & 3 zones (both exterior leader callouts snapped inside; middle corridor stays white!)
+    assert len(ws["levels"]) == 3
+    assert len(ws["zones"]) == 3
+    assert [Decimal(l["excavation_level_dmd"]) for l in ws["levels"]] == [
+        Decimal("-1.50"),
+        Decimal("-3.59"),
+        Decimal("-4.89"),
+    ]
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+    hull = extract_vector_stage_only(dxf_path, crop_box=active_crop).shoring_pile_hull
+    assert hull is not None
+
+    # Every zone (including both snapped pit zones) must lie strictly inside `shoring_hull`
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    for dmd_val in (Decimal("-1.50"), Decimal("-3.59"), Decimal("-4.89")):
+        z = zones_by_dmd[dmd_val]
+        zp = ShapelyPolygon([(p["x"], p["y"]) for p in z["points"]]).buffer(0)
+        assert zp.is_valid
+        assert zp.difference(hull.buffer(0.01)).area < 1e-4
+
+    # Both snapped pits must lie to the right of the main slab (x > main_slab centroid x)
+    main_x = zones_by_dmd[Decimal("-1.50")]["x_ratio"]
+    sump_x = zones_by_dmd[Decimal("-3.59")]["x_ratio"]
+    lift_x = zones_by_dmd[Decimal("-4.89")]["x_ratio"]
+    assert sump_x > main_x + 0.25
+    assert lift_x > main_x + 0.25
+
+    # Lift pit (y=15..34 in world -> bottom in screen y) lies below sump pit (y=40..59 -> top in screen y)
+    assert zones_by_dmd[Decimal("-4.89")]["y_ratio"] > zones_by_dmd[Decimal("-3.59")]["y_ratio"] + 0.15
+
+    # Middle corridor center lies between main slab and right pits -> zero zones may contain it
+    corridor_x = (main_x + sump_x) * 0.5 + 0.04
+    corridor_pt = ShapelyPoint(corridor_x, zones_by_dmd[Decimal("-1.50")]["y_ratio"])
+    for z in ws["zones"]:
+        zp = ShapelyPolygon([(p["x"], p["y"]) for p in z["points"]])
+        assert not zp.contains(corridor_pt)
+
+    zone_models = [PlotZone.model_validate(z) for z in ws["zones"]]
+    assert check_callout_overlaps(zone_models) == []
+    assert check_callout_bounds(zone_models) == []
+
+
+def test_dual_datum_tightly_packed_pits_reject_cross_pit_local_mismatch(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Verify offset-consistent Pass 2 pairing & consensus local_reference_m validation:
+    - Two tightly packed adjacent pits (`-8.02` / `-3.49 DMD` and `-8.72` / `-4.19 DMD`) where
+      `"-8.02"` sits spatially CLOSER to `"-4.19 DMD"` must NEVER pair as `"-8.02 = -4.19 M DMD"`;
+      the deeper pit resolves cleanly to `-8.72 = -4.19 M DMD`.
+    - A DMD-only callout (`-4.89 DMD`) on the same dual-datum sheet derives `-9.42 = -4.89 M DMD`.
+    - Even a pre-mismatched equation string `"-8.02 = -4.19 DMD"` self-corrects via consensus
+      offset validation to `raw_elevation_m = -8.72`, `excavation_level_dmd = -4.19`.
+    """
+    from app.domains.drawing_extraction.base import DrawingDocumentContent, RawTextSpan
+    from app.domains.drawing_extraction.condition1_box_grouper import extract_universal_elevation_anchors
+    from app.schemas.canonical import NormalizedPoint
+
+    # Part A: Direct unit check on pre-mismatched string `"-8.02 = -4.19 DMD"` alongside consensus pairs
+    spans = [
+        RawTextSpan(text="-5.50 = -0.97 DMD", center=NormalizedPoint(x=0.25, y=0.25), source_file="plot.dxf"),
+        RawTextSpan(text="-6.62 = -2.09 DMD", center=NormalizedPoint(x=0.70, y=0.25), source_file="plot.dxf"),
+        RawTextSpan(text="-8.02 = -3.49 DMD", center=NormalizedPoint(x=0.25, y=0.70), source_file="plot.dxf"),
+        # Deliberately corrupted cross-pit equation string (-8.02 + 4.53 = -3.49 != -4.19)
+        RawTextSpan(text="-8.02 = -4.19 DMD", center=NormalizedPoint(x=0.70, y=0.70), source_file="plot.dxf"),
+    ]
+    anchors, _tb, _ds, _do, _drs, _warns = extract_universal_elevation_anchors(
+        content=DrawingDocumentContent(full_text="", spans=spans),
+        plot_bgr=None,
+        drawing_primitives_count=0,
+        skip_tile_ocr=True,
+    )
+    by_dmd = {a.excavation_level_dmd: a for a in anchors}
+    assert by_dmd[Decimal("-4.19")].raw_elevation_m == Decimal("-8.72")
+    assert by_dmd[Decimal("-4.19")].datum_offset_m == Decimal("4.53")
+
+    # Part B: Full DXF end-to-end with tightly packed split tokens where "-8.02" is closer to "-4.19 DMD"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 70), (0, 70)], close=True)
+
+    # 2 reference boxes establishing consensus offset (+4.53) dynamically under DMD_DIRECT
+    msp.add_lwpolyline([(8, 42), (44, 42), (44, 64), (8, 64)], close=True)
+    msp.add_text("-5.50 = -0.97 DMD", dxfattribs={"height": 1.2}).set_placement((24, 53))
+
+    msp.add_lwpolyline([(54, 42), (92, 42), (92, 64), (54, 64)], close=True)
+    msp.add_text("-6.62 = -2.09 DMD", dxfattribs={"height": 1.2}).set_placement((72, 53))
+
+    # Tightly packed Pit 1 (-8.02 / -3.49 DMD) & Pit 2 (-8.72 / -4.19 DMD)
+    # Place "-8.02" at (32.0, 21.0) -> distance 1.8m (0.018) to "-4.19 DMD" at (33.8, 21.0),
+    # while "-3.49 DMD" sits vertically at (32.0, 23.2) (dist 0.031) and "-8.72" sits at (36.8, 19.8) (dist 0.034).
+    msp.add_lwpolyline([(8, 8), (33, 8), (33, 34), (8, 34)], close=True)
+    msp.add_text("-8.02", dxfattribs={"height": 1.1}).set_placement((32.0, 21.0))
+    msp.add_text("-3.49 DMD", dxfattribs={"height": 1.1}).set_placement((32.0, 23.2))
+
+    msp.add_lwpolyline([(33, 8), (62, 8), (62, 34), (33, 34)], close=True)
+    msp.add_text("-4.19 DMD", dxfattribs={"height": 1.1}).set_placement((33.8, 21.0))
+    msp.add_text("-8.72", dxfattribs={"height": 1.1}).set_placement((36.8, 19.8))
+
+    # Box 5: DMD-only callout ("-4.89 DMD") -> derives "-9.42 = -4.89 M DMD" from consensus offset
+    msp.add_lwpolyline([(66, 8), (92, 8), (92, 34), (66, 34)], close=True)
+    msp.add_text("-4.89 DMD", dxfattribs={"height": 1.2}).set_placement((78, 21.0))
+
+    dxf_path = tmp_path / "tight_pits_dual_datum.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-217")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "2.00",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("tight_pits_dual_datum.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    levels = ws["levels"]
+    assert len(levels) == 5
+    actual_pairs = [(Decimal(l["raw_elevation_m"]), Decimal(l["excavation_level_dmd"])) for l in levels]
+    assert actual_pairs == [
+        (Decimal("-5.50"), Decimal("-0.97")),
+        (Decimal("-6.62"), Decimal("-2.09")),
+        (Decimal("-8.02"), Decimal("-3.49")),
+        (Decimal("-8.72"), Decimal("-4.19")),
+        (Decimal("-9.42"), Decimal("-4.89")),
+    ]
+
+
+def test_step1_same_level_adjacent_slab_merging_and_subface_absorption(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Step 1 + Anti-Swallow verification:
+    - An L-shaped slab split by internal lines into 3 edge-sharing `-2.09 DMD` sub-faces merges
+      into ONE continuous non-convex L-shaped polygon with all LevelPins preserved.
+    - A compact isolated single-level footing loop (`<= 6.5%` plot area, `solidity >= 0.70`)
+      absorbs its tiny internal construction subdivision (`< 1.2%`) cleanly.
+    - A nested deeper pit (`-4.89 DMD`) inside the merged L-shaped slab retains `nesting_depth = 1`,
+      `z_index > parent.z_index`, and exact `outer.difference(inner)` net area subtraction.
+    - An adjacent walled unnumbered corridor remains strictly white (uncolored).
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6  # meters
+    for lay in ("S-SECANT", "PA-SLAB", "PA-PIT", "PA-CORRIDOR", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    # 1. Outer 100x76 site extents + shoring perimeter (10..90 x 10..66) framed by S-SECANT piles
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 2. L-shaped `-2.09 DMD` slab built from 3 edge-sharing planar faces:
+    #    - Sub-face A (12..42 x 38..64) with `-2.09 DMD`
+    #    - Sub-face B (42..68 x 38..64, sharing edge x=42 with Sub-face A) with `-2.09 DMD`
+    #    - Vertical leg (12..42 x 12..38, sharing edge y=38 with Sub-face A) with `-2.09 DMD`
+    #      and a deeper nested lift pit (`-4.89 DMD`, 18..32 x 16..28)
+    msp.add_lwpolyline([(12, 38), (68, 38), (68, 64), (12, 64)], close=True, dxfattribs={"layer": "PA-SLAB"})
+    msp.add_line((42, 38), (42, 64), dxfattribs={"layer": "PA-SLAB"})
+    msp.add_text("-2.09 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((25, 51))
+    msp.add_text("-2.09 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((55, 51))
+
+    msp.add_lwpolyline([(12, 12), (42, 12), (42, 38), (12, 38)], close=True, dxfattribs={"layer": "PA-SLAB"})
+    msp.add_text("-2.09 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((35, 32))
+
+    # Nested deeper lift pit strictly inside the vertical leg
+    msp.add_lwpolyline([(18, 16), (32, 16), (32, 28), (18, 28)], close=True, dxfattribs={"layer": "PA-PIT"})
+    msp.add_text("-4.89 DMD", dxfattribs={"layer": "TEXT", "height": 1.1}).set_placement((23, 22))
+
+    # 3. Adjacent walled UNNUMBERED corridor on the right (70..88 x 12..64) -> MUST stay strictly white!
+    msp.add_lwpolyline([(70, 12), (88, 12), (88, 64), (70, 64)], close=True, dxfattribs={"layer": "PA-CORRIDOR"})
+
+    dxf_path = tmp_path / "step1_merged_l_slab_and_nested_pit.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-218")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("step1_merged_l_slab.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    # Exact 2 levels (-2.09 and -4.89) and ONLY 2 zones (the 3 edge-sharing L-slab pieces merged into ONE!)
+    assert len(ws["levels"]) == 2
+    assert len(ws["zones"]) == 2
+    assert [Decimal(l["excavation_level_dmd"]) for l in ws["levels"]] == [
+        Decimal("-2.09"),
+        Decimal("-4.89"),
+    ]
+    # All 4 pins (3 from merged L-slab + 1 from nested pit) are preserved!
+    assert len(ws["pins"]) == 4
+    assert len(ws["levels"][0]["pin_ids"]) == 3
+    assert len(ws["levels"][1]["pin_ids"]) == 1
+
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    l_slab = zones_by_dmd[Decimal("-2.09")]
+    deep_pit = zones_by_dmd[Decimal("-4.89")]
+
+    # Verify continuous L-shaped merged polygon (valid, non-convex, spans all 3 touching pieces)
+    l_poly = ShapelyPolygon([(p["x"], p["y"]) for p in l_slab["points"]])
+    pit_poly = ShapelyPolygon([(p["x"], p["y"]) for p in deep_pit["points"]])
+    assert l_poly.is_valid and pit_poly.is_valid
+    l_solidity = float(l_poly.area) / max(float(l_poly.convex_hull.area), 1e-9)
+    assert l_solidity < 0.90, f"Expected merged non-convex L-shaped polygon, got solidity={l_solidity:.3f}"
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _to_crop(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - (wy / 76.0)
+        nx = (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6)
+        ny = (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6)
+        return ShapelyPoint(nx, ny)
+
+    assert l_poly.contains(_to_crop(55.0, 51.0))
+    # Adjacent walled unnumbered corridor center (79, 38) MUST stay strictly white
+    corridor_pt = _to_crop(79.0, 38.0)
+    assert not l_poly.contains(corridor_pt)
+    assert not pit_poly.contains(corridor_pt)
+
+    # Nested deeper pit retains nesting_depth = 1, parent_zone_id = l_slab, higher z_index,
+    # and exact outer.difference(inner) Decimal net area subtraction!
+    assert deep_pit["nesting_depth"] == 1
+    assert deep_pit["parent_zone_id"] == l_slab["zone_id"]
+    assert deep_pit["z_index"] > l_slab["z_index"]
+    assert Decimal(l_slab["area_sqm"]) == Decimal(l_slab["raw_area_sqm"]) - Decimal(deep_pit["raw_area_sqm"])
+
+    zone_models = [PlotZone.model_validate(z) for z in ws["zones"]]
+    assert check_callout_overlaps(zone_models) == []
+    assert check_callout_bounds(zone_models) == []
+
+
+def test_anti_swallow_large_outer_loop_preserves_white_corridors(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Anti-swallow verification:
+    A large closed CAD outer loop (`> 6.5%` plot area) enclosing BOTH a numbered bay (`-2.09 DMD`)
+    AND an adjacent unnumbered planar corridor (`>= 1.2%` area) must NEVER be auto-promoted across
+    the corridor—only the numbered bay gets colored while the corridor stays strictly white.
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-SLAB", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # Large outer CAD loop (14..78 x 16..60 -> ~37% plot area, > 6.5%) divided internally at x=44:
+    #   - Left bay (14..44 x 16..60) has `-2.09 DMD`
+    #   - Right corridor (44..78 x 16..60, ~19% plot area) has NO elevation label -> MUST stay white!
+    msp.add_lwpolyline([(14, 16), (78, 16), (78, 60), (14, 60)], close=True, dxfattribs={"layer": "PA-SLAB"})
+    msp.add_line((44, 16), (44, 60), dxfattribs={"layer": "PA-SLAB"})
+    msp.add_text("-2.09 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((28, 38))
+
+    dxf_path = tmp_path / "anti_swallow_large_loop.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-219")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("anti_swallow_large_loop.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 1
+    assert len(ws["zones"]) == 1
+    z_poly = ShapelyPolygon([(p["x"], p["y"]) for p in ws["zones"][0]["points"]])
+    assert z_poly.is_valid
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _to_crop(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - (wy / 76.0)
+        nx = (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6)
+        ny = (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6)
+        return ShapelyPoint(nx, ny)
+
+    # Numbered left bay IS colored, unnumbered right corridor inside the large outer loop stays WHITE!
+    assert z_poly.contains(_to_crop(28.0, 38.0))
+    assert not z_poly.contains(_to_crop(60.0, 38.0))
+
+
+def test_multi_zone_leader_propagation_colors_companion_pit(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Multi-zone leader propagation verification:
+    A single elevation callout (`-3.39 DMD`) placed inside Slab 1 with a CAD `LEADER` whose tail
+    sits near `-3.39 DMD` and whose arrowhead tip points into a second unnumbered companion pit at
+    the same level must color BOTH true planar faces while keeping an adjacent walled corridor white.
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-SLAB", "PA-PIT", "36-TAGLVL", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 1. Slab 1 (14..42 x 18..58) with internal `-3.39 DMD` callout placed near right side (36, 38)
+    msp.add_lwpolyline([(14, 18), (42, 18), (42, 58), (14, 58)], close=True, dxfattribs={"layer": "PA-SLAB"})
+    msp.add_text("-3.39 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((36, 38))
+
+    # 2. Companion pit (48..64 x 28..48) separated by a narrow gap, NO interior text,
+    #    pointed to by a CAD LEADER whose tail is at (38, 38) and arrowhead tip is at (55, 38)!
+    msp.add_lwpolyline([(48, 28), (64, 28), (64, 48), (48, 48)], close=True, dxfattribs={"layer": "PA-PIT"})
+    msp.add_leader([(55, 38), (44, 38), (38, 38)], dxfattribs={"layer": "36-TAGLVL"})
+
+    # 3. Adjacent walled unnumbered corridor (70..86 x 18..58) -> MUST remain strictly white!
+    msp.add_lwpolyline([(70, 18), (86, 18), (86, 58), (70, 58)], close=True, dxfattribs={"layer": "PA-SLAB"})
+
+    dxf_path = tmp_path / "multi_zone_leader_propagation.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-220")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("multi_zone_leader.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    # Exact 1 level (-3.39 DMD) coloring BOTH Slab 1 AND the pointed companion pit (2 zones total!)
+    assert len(ws["levels"]) == 1
+    assert Decimal(ws["levels"][0]["excavation_level_dmd"]) == Decimal("-3.39")
+    assert len(ws["zones"]) == 2
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _to_crop(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - (wy / 76.0)
+        nx = (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6)
+        ny = (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6)
+        return ShapelyPoint(nx, ny)
+
+    zone_polys = [ShapelyPolygon([(p["x"], p["y"]) for p in z["points"]]) for z in ws["zones"]]
+    assert all(p.is_valid for p in zone_polys)
+    assert any(p.contains(_to_crop(26.0, 38.0)) for p in zone_polys)  # Slab 1 colored
+    assert any(p.contains(_to_crop(56.0, 38.0)) for p in zone_polys)  # Companion pit colored via LEADER
+    corridor_pt = _to_crop(78.0, 38.0)
+    assert not any(p.contains(corridor_pt) for p in zone_polys)       # White corridor untouched!
+
+    zone_models = [PlotZone.model_validate(z) for z in ws["zones"]]
+    assert check_callout_overlaps(zone_models) == []
+    assert check_callout_bounds(zone_models) == []
+
+
+def test_multi_vertex_lwpolyline_leader_colors_central_multi_stepped_slab(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Multi-vertex `LWPOLYLINE` leader verification:
+    A 3-vertex open `LWPOLYLINE` leader (horizontal landing + angled shaft on `36-TAGLVL`)
+    pointing from an exterior `-0.97 DMD` callout into a central multi-stepped L-shaped slab
+    extracts as a pointer vector and colors the exact stepped slab while keeping an adjacent
+    walled corridor strictly white.
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.hybrid_level_extractor import extract_dxf_pointer_vectors
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-SLAB", "36-TAGLVL", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # 1. Central multi-stepped L-shaped slab (NO interior text!)
+    stepped_slab = [(26, 20), (62, 20), (62, 38), (46, 38), (46, 56), (26, 56)]
+    msp.add_lwpolyline(stepped_slab, close=True, dxfattribs={"layer": "PA-SLAB"})
+
+    # Exterior/edge `-0.97 DMD` callout at (16, 48) with a 3-vertex open LWPOLYLINE leader
+    # (landing (18, 48) -> elbow (22, 48) -> arrowhead tip (34, 42) inside the stepped slab!)
+    msp.add_text("-0.97 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((16, 48))
+    msp.add_lwpolyline([(18, 48), (22, 48), (34, 42)], close=False, dxfattribs={"layer": "36-TAGLVL"})
+
+    # 2. Adjacent walled unnumbered corridor on the right (68..86 x 18..58) -> MUST stay strictly white!
+    msp.add_lwpolyline([(68, 18), (86, 18), (86, 58), (68, 58)], close=True, dxfattribs={"layer": "PA-SLAB"})
+
+    dxf_path = tmp_path / "three_vertex_lwpolyline_leader.dxf"
+    doc.saveas(str(dxf_path))
+
+    # Direct check that the 3-vertex open LWPOLYLINE is extracted as a pointer vector
+    ptrs = extract_dxf_pointer_vectors(dxf_path, crop_box=None)
+    assert any(p.source_kind == "POINTER_LINE" and not p.directed for p in ptrs)
+
+    est_id = _create_estimation(isolated_client, "EST-2026-221")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("three_vertex_leader.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 1
+    assert Decimal(ws["levels"][0]["excavation_level_dmd"]) == Decimal("-0.97")
+    assert len(ws["zones"]) == 1
+
+    z_poly = ShapelyPolygon([(p["x"], p["y"]) for p in ws["zones"][0]["points"]])
+    assert z_poly.is_valid
+    solidity = float(z_poly.area) / max(float(z_poly.convex_hull.area), 1e-9)
+    assert solidity < 0.90, f"Expected multi-stepped L-shaped slab polygon, got solidity={solidity:.3f}"
+
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _to_crop(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - (wy / 76.0)
+        nx = (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6)
+        ny = (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6)
+        return ShapelyPoint(nx, ny)
+
+    assert z_poly.contains(_to_crop(36.0, 44.0))       # Upper arm of central stepped slab colored
+    assert z_poly.contains(_to_crop(54.0, 28.0))       # Lower-right wing of stepped slab colored
+    assert not z_poly.contains(_to_crop(77.0, 38.0))   # Right unnumbered corridor stays strictly white!
+
+
+def test_hole_aware_outer_slab_planar_face_passes_pass1_with_nested_pits(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Hole-aware planar containment & utility-layer hygiene verification:
+    - `_different_level_anchors_inside` ignores anchors sitting inside punched `poly.interiors`
+      pit holes while still flagging anchors inside the solid slab ring.
+    - Utility/MEP crossing lines (`UTIL-WATER`, `MEP-DRAIN`) are excluded from planar face
+      partitioning so an outer `-2.97 DMD` slab enclosing two deeper nested pits (`-3.39 DMD`,
+      `-4.59 DMD`) stays whole, assigns `nesting_depth = 1` to both pits, and computes exact
+      `Decimal` `outer.difference(inner)` net area subtraction.
+    """
+    from shapely.geometry import Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.condition1_box_grouper import (
+        ElevationAnchor,
+        _different_level_anchors_inside,
+    )
+    from app.schemas.canonical import ConfidenceLevel
+
+    # Part A: Direct unit check on hole-aware `_different_level_anchors_inside`
+    outer_with_holes = ShapelyPolygon(
+        [(0.10, 0.10), (0.60, 0.10), (0.60, 0.60), (0.10, 0.60)],
+        holes=[
+            [(0.18, 0.18), (0.30, 0.18), (0.30, 0.30), (0.18, 0.30)],
+            [(0.40, 0.40), (0.52, 0.40), (0.52, 0.52), (0.40, 0.52)],
+        ],
+    )
+    test_anchors = [
+        ElevationAnchor("A-01", 0.35, 0.14, Decimal("-2.97"), Decimal("-2.97"), Decimal("0.00"), "-2.97", "Slab", "CAD_ENTITY", ConfidenceLevel.HIGH, True),
+        ElevationAnchor("A-02", 0.24, 0.24, Decimal("-3.39"), Decimal("-3.39"), Decimal("0.00"), "-3.39", "Pit1", "CAD_ENTITY", ConfidenceLevel.HIGH, True),
+        ElevationAnchor("A-03", 0.46, 0.46, Decimal("-4.59"), Decimal("-4.59"), Decimal("0.00"), "-4.59", "Pit2", "CAD_ENTITY", ConfidenceLevel.HIGH, True),
+    ]
+    # Both deeper pits sit strictly inside `interiors` holes -> zero false flags!
+    assert _different_level_anchors_inside(outer_with_holes, 0, test_anchors) == []
+
+    # An anchor placed inside the SOLID slab ring (outside the holes) MUST still be flagged
+    solid_intruder = ElevationAnchor("A-04", 0.14, 0.50, Decimal("-1.50"), Decimal("-1.50"), Decimal("0.00"), "-1.50", "Other", "CAD_ENTITY", ConfidenceLevel.HIGH, True)
+    assert _different_level_anchors_inside(outer_with_holes, 0, [*test_anchors, solid_intruder]) == [3]
+
+    # Part B: Full DXF end-to-end with crossing utility lines & 2 nested pits inside outer slab
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-SLAB", "PA-PIT", "UTIL-WATER", "MEP-DRAIN", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 76), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 66), (10, 66)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 4):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 66), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(14, 63, 4):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # Outer `-2.97 DMD` slab (14..66 x 16..60) with 2 nested deeper pits inside it
+    msp.add_lwpolyline([(14, 16), (66, 16), (66, 60), (14, 60)], close=True, dxfattribs={"layer": "PA-SLAB"})
+    msp.add_text("-2.97 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((38, 52))
+
+    # Crossing utility/MEP service lines slicing across the slab -> MUST be filtered out!
+    msp.add_line((10, 38), (90, 38), dxfattribs={"layer": "UTIL-WATER"})
+    msp.add_line((40, 10), (40, 66), dxfattribs={"layer": "MEP-DRAIN"})
+
+    # Nested Pit 1 (-3.39 DMD) & Nested Pit 2 (-4.59 DMD)
+    msp.add_lwpolyline([(20, 22), (34, 22), (34, 34), (20, 34)], close=True, dxfattribs={"layer": "PA-PIT"})
+    msp.add_text("-3.39 DMD", dxfattribs={"layer": "TEXT", "height": 1.1}).set_placement((25, 28))
+
+    msp.add_lwpolyline([(46, 22), (60, 22), (60, 34), (46, 34)], close=True, dxfattribs={"layer": "PA-PIT"})
+    msp.add_text("-4.59 DMD", dxfattribs={"layer": "TEXT", "height": 1.1}).set_placement((51, 28))
+
+    dxf_path = tmp_path / "hole_aware_nested_pits_and_utilities.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-222")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("hole_aware_slab.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 3
+    assert len(ws["zones"]) == 3
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    outer_z = zones_by_dmd[Decimal("-2.97")]
+    pit1_z = zones_by_dmd[Decimal("-3.39")]
+    pit2_z = zones_by_dmd[Decimal("-4.59")]
+
+    # Outer slab remained intact despite crossing UTIL-WATER/MEP-DRAIN lines and encloses both nested pits!
+    assert pit1_z["nesting_depth"] == 1 and pit1_z["parent_zone_id"] == outer_z["zone_id"]
+    assert pit2_z["nesting_depth"] == 1 and pit2_z["parent_zone_id"] == outer_z["zone_id"]
+    assert pit1_z["z_index"] > outer_z["z_index"]
+    assert pit2_z["z_index"] > outer_z["z_index"]
+    assert Decimal(outer_z["area_sqm"]) == (
+        Decimal(outer_z["raw_area_sqm"]) - Decimal(pit1_z["raw_area_sqm"]) - Decimal(pit2_z["raw_area_sqm"])
+    )
+
+
+def test_square_lift_pit_preserved_xref_layer_stripped_and_spillover_guard() -> None:
+    """Verify three universal CAD geometry invariants:
+    1. AutoCAD XREF layer prefix (`...DETAIL$0$ST-LEVEL`) is stripped before layer hygiene filtering
+       so structural layers inside XREFs named `*DETAIL*` are preserved while `*XREF$0$GRID*` is excluded.
+    2. `_is_text_tag_wrapper` exempts wide flat text frames (`cw/ch >= 2.0`) while NEVER discarding
+       compact square lift/sump pits (`cw/ch ~ 1.1`, `area ~ 0.0013`).
+    3. A low-solidity corridor spillover `planar-face-*` (`area > 0.16`, `solidity < 0.58`) enclosing
+       smaller native closed `vec-dxf-loop-*` polygons is rejected in favor of the tight closed loop.
+    """
+    from types import SimpleNamespace
+    from shapely.geometry import Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.condition1_box_grouper import (
+        ElevationAnchor,
+        _is_text_tag_wrapper,
+        assign_anchors_to_smallest_enclosing_polygons,
+    )
+    from app.domains.drawing_extraction.vector_polygonizer import (
+        CandidateCadPolygon,
+        VectorPolygonizeResult,
+        _is_structural_boundary_entity,
+    )
+    from app.schemas.canonical import ConfidenceLevel, NormalizedPoint
+
+    # 1. XREF $0$ layer prefix stripping
+    xref_structural = SimpleNamespace(
+        dxf=SimpleNamespace(layer="1504ST-XREF$0$41-1436-SHORING LAYOUT & DETAIL$0$ST-LEVEL", linetype="CONTINUOUS")
+    )
+    xref_grid = SimpleNamespace(
+        dxf=SimpleNamespace(layer="1504ST-XREF$0$S-GRID", linetype="CONTINUOUS")
+    )
+    assert _is_structural_boundary_entity(xref_structural) is True
+    assert _is_structural_boundary_entity(xref_grid) is False
+
+    # 2. Square lift pit (0.036 x 0.036, aspect=1.0, area=0.0013) MUST NOT be flagged as text wrapper;
+    #    flat horizontal text box (0.060 x 0.018, aspect=3.33, area=0.0011) MUST be flagged.
+    anchor = ElevationAnchor(
+        "A-12", 0.72, 0.41, Decimal("-9.42"), Decimal("-4.89"), Decimal("4.53"),
+        "-9.42 = -4.89 DMD", "Lift Pit", "CAD_ENTITY", ConfidenceLevel.HIGH, True,
+    )
+    tag_bboxes = [(0.69, 0.40, 0.75, 0.42)]
+
+    pit_poly = ShapelyPolygon([(0.702, 0.392), (0.738, 0.392), (0.738, 0.428), (0.702, 0.428)])
+    pit_cand = CandidateCadPolygon(
+        poly_id="planar-face-pit",
+        shapely_poly=pit_poly,
+        points=[NormalizedPoint(x=x, y=y) for x, y in list(pit_poly.exterior.coords)[:-1]],
+        centroid=NormalizedPoint(x=0.72, y=0.41),
+        normalized_area=float(pit_poly.area),
+        solidity=1.0,
+        bbox=pit_poly.bounds,
+        source="VECTOR_DXF",
+    )
+    assert _is_text_tag_wrapper(pit_cand, anchor, tag_bboxes) is False
+
+    flat_poly = ShapelyPolygon([(0.690, 0.401), (0.750, 0.401), (0.750, 0.419), (0.690, 0.419)])
+    flat_cand = CandidateCadPolygon(
+        poly_id="planar-face-tag",
+        shapely_poly=flat_poly,
+        points=[NormalizedPoint(x=x, y=y) for x, y in list(flat_poly.exterior.coords)[:-1]],
+        centroid=NormalizedPoint(x=0.72, y=0.41),
+        normalized_area=float(flat_poly.area),
+        solidity=1.0,
+        bbox=flat_poly.bounds,
+        source="VECTOR_DXF",
+    )
+    assert _is_text_tag_wrapper(flat_cand, anchor, tag_bboxes) is True
+
+    # 3. Low-solidity corridor spillover `planar-face-*` (area > 0.16, solidity < 0.58) containing a
+    #    smaller native `vec-dxf-loop-*` is rejected so the anchor binds to the clean closed loop.
+    spillover_poly = ShapelyPolygon(
+        [(0.10, 0.10), (0.85, 0.10), (0.85, 0.25), (0.28, 0.25), (0.28, 0.85), (0.10, 0.85)]
+    )  # L-corridor area = 0.2205 (> 0.16), hull = 0.5625, solidity = 0.39 (< 0.58)
+    inner_loop = ShapelyPolygon([(0.12, 0.12), (0.32, 0.12), (0.32, 0.24), (0.12, 0.24)])
+    spill_cand = CandidateCadPolygon(
+        poly_id="planar-face-spill",
+        shapely_poly=spillover_poly,
+        points=[NormalizedPoint(x=x, y=y) for x, y in list(spillover_poly.exterior.coords)[:-1]],
+        centroid=NormalizedPoint(x=0.20, y=0.20),
+        normalized_area=float(spillover_poly.area),
+        solidity=float(spillover_poly.area / spillover_poly.convex_hull.area),
+        bbox=spillover_poly.bounds,
+        source="VECTOR_DXF",
+    )
+    loop_cand = CandidateCadPolygon(
+        poly_id="vec-dxf-loop-1",
+        shapely_poly=inner_loop,
+        points=[NormalizedPoint(x=x, y=y) for x, y in list(inner_loop.exterior.coords)[:-1]],
+        centroid=NormalizedPoint(x=0.22, y=0.18),
+        normalized_area=float(inner_loop.area),
+        solidity=1.0,
+        bbox=inner_loop.bounds,
+        source="VECTOR_DXF",
+    )
+    a_slab = ElevationAnchor(
+        "A-01", 0.22, 0.18, Decimal("-2.09"), Decimal("-2.09"), Decimal("0.00"),
+        "-2.09 DMD", "Slab", "CAD_ENTITY", ConfidenceLevel.HIGH, True,
+    )
+    poly_res = VectorPolygonizeResult(
+        candidates=[spill_cand, loop_cand],
+        outer_perimeter=None,
+        dxf_dims_m=None,
+        page_w_pt=842.0,
+        page_h_pt=595.0,
+        drawing_primitives_count=20,
+        vector_segments_extracted=20,
+        vector_polygons_count=2,
+        raster_polygons_count=0,
+    )
+    readings, _ = assign_anchors_to_smallest_enclosing_polygons([a_slab], poly_res, None, [])
+    assert len(readings) == 1
+    assert readings[0].box.normalized_area == pytest.approx(float(inner_loop.area), rel=0.05)
+
+
+def test_strut_double_line_exclusion_and_trimmed_wall_and_corner_repair(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Verify universal offline strut exclusion & trim repair:
+    1. Strut/bracing/waler CAD layers (`ST-STRUT`, `SHORING-BRACING`) are filtered out.
+    2. Unnamed layer `'0'` standalone 2-vertex double-line bracing struts crossing a slab are
+       excluded from polygonization so the slab stays whole (zero strut slicing).
+    3. Multi-vertex `PA-EXCAVATION` polylines with parallel legs are NEVER falsely flagged as struts.
+    4. Collinear wall gaps (`~0.015`) trimmed where a strut crossed AND box corners truncated right
+       along a removed strut edge are repaired automatically via degree-1 dangling geometry.
+    """
+    from types import SimpleNamespace
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.vector_polygonizer import (
+        _is_structural_boundary_entity,
+        extract_vector_stage_only,
+    )
+    from app.schemas.canonical import PlotCropBox
+
+    # 1. Layer hygiene check for strut/bracing/waler tokens
+    for bad_layer in ("ST-STRUT", "SHORING_BRACING", "WALER-BEAM", "RAKER-01"):
+        ent = SimpleNamespace(dxf=SimpleNamespace(layer=bad_layer, linetype="CONTINUOUS"))
+        assert _is_structural_boundary_entity(ent) is False
+
+    # 2. Build 100x100 DXF with secant pile perimeter (10..90 x 10..90)
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-EXCAVATION", "PA-SLOPE", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 100), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 90), (10, 90)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 5):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 90), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(15, 86, 5):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # Zone A (-2.97 DMD): large upper slab (16..76 x 56..84) whose bottom wall at y=56 has a
+    # 1.2m strut-trim gap (44.4..45.6) right where a diagonal double-line strut on layer '0' crosses!
+    msp.add_lwpolyline([(16, 56), (16, 84), (76, 84), (76, 56)], close=False, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_line((16, 56), (44.4, 56), dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_line((45.6, 56), (76, 56), dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-2.97 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((30, 72))
+
+    # Diagonal double-line strut on layer '0' slicing across Zone A (length ~ 48m, flange gap = 0.85m)
+    msp.add_line((26, 88), (62, 44), dxfattribs={"layer": "0"})
+    msp.add_line((26.65, 88.55), (62.65, 44.55), dxfattribs={"layer": "0"})
+
+    # Zone B (-2.27 DMD): multi-vertex PA-EXCAVATION U-shape (18..42 x 18..42) with two parallel
+    # horizontal step walls 1.0m apart (y=18 and y=19) — MUST NOT be flagged as a strut!
+    msp.add_lwpolyline([(18, 42), (18, 18), (42, 18), (42, 42)], close=False, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_lwpolyline([(18, 42), (42, 42)], close=False, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_lwpolyline([(19, 17), (19, 19), (41, 19)], close=False, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-2.27 DMD", dxfattribs={"layer": "TEXT", "height": 1.3}).set_placement((28, 30))
+
+    # Zone C (-2.89 DMD): lower-right pit (58..78 x 18..42) whose right corner (78, 30) was
+    # truncated right along a vertical double-line strut on layer '0' at x=76.5 / x=77.3!
+    msp.add_lwpolyline(
+        [(76.5, 28.5), (58, 18), (58, 42), (76.5, 31.5)],
+        close=False,
+        dxfattribs={"layer": "PA-EXCAVATION"},
+    )
+    msp.add_text("-2.89 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((64, 30))
+    msp.add_lwpolyline([(76.5, 14), (76.5, 48)], close=False, dxfattribs={"layer": "0"})
+    msp.add_lwpolyline([(77.3, 14), (77.3, 48)], close=False, dxfattribs={"layer": "0"})
+
+    dxf_path = tmp_path / "strut_exclusion_and_trim_repair.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-223")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("strut_trim.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 3
+    assert len(ws["zones"]) == 3
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _w2n(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - wy / 100.0
+        return ShapelyPoint(
+            (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6),
+            (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6),
+        )
+
+    # Zone A (-2.97 DMD) must stay whole across the removed diagonal strut (covers BOTH left (24,72) & right (68,72))
+    za_poly = ShapelyPolygon([(p["x"], p["y"]) for p in zones_by_dmd[Decimal("-2.97")]["points"]]).buffer(0)
+    assert za_poly.is_valid
+    assert za_poly.contains(_w2n(24, 72))
+    assert za_poly.contains(_w2n(68, 72))
+
+    # Zone B (-2.27 DMD) kept its multi-vertex PA-EXCAVATION wall intact (compact square, zero white-corridor spill)
+    zb_poly = ShapelyPolygon([(p["x"], p["y"]) for p in zones_by_dmd[Decimal("-2.27")]["points"]]).buffer(0)
+    assert zb_poly.is_valid
+    assert (zb_poly.area / max(zb_poly.convex_hull.area, 1e-9)) >= 0.90
+    assert not zb_poly.contains(_w2n(50, 30))  # Middle white corridor remains white
+
+    # Zone C (-2.89 DMD) closed its strut-truncated corner cleanly without leaking into the white corridor
+    zc_poly = ShapelyPolygon([(p["x"], p["y"]) for p in zones_by_dmd[Decimal("-2.89")]["points"]]).buffer(0)
+    assert zc_poly.is_valid
+    assert zc_poly.contains(_w2n(64, 30))
+    assert not zc_poly.contains(_w2n(50, 30))
+
+
+def test_slope_hachure_comb_exclusion_and_narrow_strip_anti_leak_guards(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """Verify three universal anti-leak guards:
+    1. Dense short parallel slope-batter hachure comb ticks (`>= 5` tight bars) are excluded so
+       collinear dangling wall breaks (`~0.022`) behind the comb bridge cleanly, sealing a perimeter
+       strip (`-2.09 DMD`) off from an unnumbered central white corridor.
+    2. A long narrow structural excavation strip (`cw > 0.095`, `-1.47 DMD`) is NOT falsely treated
+       as a text tag wrapper by `_is_text_tag_wrapper`.
+    3. An internal detail `LEADER` lying inside an adjacent unnumbered white bay does NOT let the
+       neighboring strip's anchor steal that unnumbered white bay.
+    """
+    from shapely.geometry import Point as ShapelyPoint, Polygon as ShapelyPolygon
+    from app.schemas.canonical import PlotCropBox
+
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    for lay in ("S-SECANT", "PA-EXCAVATION", "PA-SLOPE", "6-OPEN EXCAVATION", "TEXT"):
+        if lay not in doc.layers:
+            doc.layers.add(lay)
+    msp = doc.modelspace()
+    msp.add_point((0, 0), dxfattribs={"layer": "TEXT"})
+    msp.add_point((100, 100), dxfattribs={"layer": "TEXT"})
+    msp.add_lwpolyline([(10, 10), (90, 10), (90, 90), (10, 90)], close=True, dxfattribs={"layer": "S-SECANT"})
+    for x in range(10, 91, 5):
+        msp.add_circle((x, 10), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((x, 90), 0.7, dxfattribs={"layer": "S-SECANT"})
+    for y in range(15, 86, 5):
+        msp.add_circle((10, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+        msp.add_circle((90, y), 0.7, dxfattribs={"layer": "S-SECANT"})
+
+    # Right-side perimeter strip (-2.09 DMD, x in 76..90, y in 10..62) separated from the big
+    # unnumbered central white corridor (x in 10..76) by a PA-SLOPE wall at x=76 that has a
+    # 1.8m symbol break (y=36.0..37.8) filled with 9 short slope hachure comb ticks!
+    msp.add_lwpolyline([(76, 10), (76, 36.0)], close=False, dxfattribs={"layer": "PA-SLOPE"})
+    msp.add_lwpolyline([(76, 37.8), (76, 62), (90, 62)], close=False, dxfattribs={"layer": "PA-SLOPE"})
+    for k in range(9):
+        ty = 36.1 + k * 0.14
+        tick_len = 1.0 if k % 2 == 0 else 0.6
+        msp.add_lwpolyline([(75.9, ty), (75.9 - tick_len, ty)], close=False, dxfattribs={"layer": "6-OPEN EXCAVATION"})
+    msp.add_text("-2.09 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((82, 30))
+
+    # Separate closed footing (-1.99 DMD) inside the central white corridor
+    msp.add_lwpolyline([(20, 20), (40, 20), (40, 42), (20, 42)], close=True, dxfattribs={"layer": "PA-EXCAVATION"})
+    msp.add_text("-1.99 DMD", dxfattribs={"layer": "TEXT", "height": 1.2}).set_placement((28, 31))
+
+    # Narrow horizontal excavation strip (-1.47 DMD, x in 46..88, y in 74..76.5 -> width=42% plot!)
+    msp.add_lwpolyline([(46, 74), (88, 74), (88, 76.5), (46, 76.5)], close=True, dxfattribs={"layer": "PA-SLOPE"})
+    msp.add_text("-1.47 DMD", dxfattribs={"layer": "TEXT", "height": 1.1}).set_placement((70, 75.2))
+
+    # Unnumbered white bay directly below the narrow strip (46..88 x 62..74) with an unrelated
+    # internal DETAIL D leader completely inside that bay (tail=(71,72.5) -> tip=(76,68))
+    msp.add_lwpolyline([(46, 62), (46, 74), (88, 74), (88, 62), (46, 62)], close=True, dxfattribs={"layer": "PA-SLOPE"})
+    msp.add_text("DETAIL D", dxfattribs={"layer": "TEXT", "height": 1.0}).set_placement((71, 72.5))
+    msp.add_leader([(76, 68), (71, 72.5)], dxfattribs={"layer": "TEXT"})
+
+    dxf_path = tmp_path / "hachure_comb_and_narrow_strip.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-224")
+    isolated_client.put(
+        f"/api/estimations/{est_id}/site-parameters",
+        json={
+            "datum_mode": "DMD_DIRECT",
+            "datum_offset_m": "0.00",
+            "gwt_dmd": "1.50",
+            "extraction_condition": "CONDITION_1_DIRECT",
+        },
+    )
+    isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "DIRECT_EXCAVATION"},
+        files=[("structural_drawings", ("hachure_strip.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    ws = isolated_client.post(f"/api/estimations/{est_id}/extract", json={}).json()
+
+    assert len(ws["levels"]) == 3
+    assert len(ws["zones"]) == 3  # Neither the central corridor nor the DETAIL D bay may be colored!
+    zones_by_dmd = {Decimal(z["excavation_level_dmd"]): z for z in ws["zones"]}
+    active_crop = PlotCropBox.model_validate(ws["plot_crop_box"])
+
+    def _w2n(wx: float, wy: float) -> ShapelyPoint:
+        fx = wx / 100.0
+        fy = 1.0 - wy / 100.0
+        return ShapelyPoint(
+            (fx - active_crop.x_min) / max(active_crop.x_max - active_crop.x_min, 1e-6),
+            (fy - active_crop.y_min) / max(active_crop.y_max - active_crop.y_min, 1e-6),
+        )
+
+    # -2.09 DMD stayed strictly inside right perimeter strip (zero leak into central corridor at (58, 35))
+    z_strip = ShapelyPolygon([(p["x"], p["y"]) for p in zones_by_dmd[Decimal("-2.09")]["points"]]).buffer(0)
+    assert z_strip.contains(_w2n(82, 30))
+    assert not z_strip.contains(_w2n(58, 35))
+
+    # -1.47 DMD stayed strictly inside its narrow horizontal strip; white bay below at (65, 68) stays white
+    z_narrow = ShapelyPolygon([(p["x"], p["y"]) for p in zones_by_dmd[Decimal("-1.47")]["points"]]).buffer(0)
+    assert z_narrow.contains(_w2n(70, 75.2))
+    assert not z_narrow.contains(_w2n(65, 68))
+
+
+def test_anti_leak_corridor_spillover_guard_rejects_midsize_swiss_cheese_sea() -> None:
+    """Defense-in-depth: `_is_corridor_spillover_face` rejects a reconstructed leaky white-corridor
+    sea (`area > 0.075`, `solidity < 0.60`, wrapping >= 2 separate closed bays) while keeping
+    compact solid slabs and native closed `vec-dxf-loop-*` slabs untouched."""
+    from shapely.geometry import Polygon as ShapelyPolygon
+
+    from app.domains.drawing_extraction.condition1_box_grouper import _is_corridor_spillover_face
+    from app.domains.drawing_extraction.vector_polygonizer import CandidateCadPolygon
+    from app.schemas.canonical import NormalizedPoint
+
+    def _mk(pid: str, poly: ShapelyPolygon) -> CandidateCadPolygon:
+        pts = [NormalizedPoint(x=float(x), y=float(y)) for x, y in list(poly.exterior.coords)[:-1]]
+        return CandidateCadPolygon(
+            poly_id=pid,
+            shapely_poly=poly,
+            points=pts,
+            centroid=NormalizedPoint(x=float(poly.centroid.x), y=float(poly.centroid.y)),
+            normalized_area=float(poly.area),
+            solidity=float(poly.area / max(poly.convex_hull.area, 1e-9)),
+            bbox=poly.bounds,
+            source="VECTOR_DXF",
+        )
+
+    # Mid-size (~0.105 area, solidity ~0.46) C-shaped corridor wrapping around two closed bays
+    hull = ShapelyPolygon([(0.10, 0.10), (0.85, 0.10), (0.85, 0.85), (0.10, 0.85)])
+    sea_poly = ShapelyPolygon(
+        [
+            (0.15, 0.15), (0.75, 0.15), (0.75, 0.23), (0.23, 0.23),
+            (0.23, 0.67), (0.75, 0.67), (0.75, 0.75), (0.15, 0.75),
+        ]
+    )  # area = 0.1312, hull = 0.36, solidity = 0.36
+    bay1 = _mk("vec-dxf-loop-1", ShapelyPolygon([(0.30, 0.28), (0.50, 0.28), (0.50, 0.44), (0.30, 0.44)]))
+    bay2 = _mk("vec-dxf-loop-2", ShapelyPolygon([(0.30, 0.48), (0.50, 0.48), (0.50, 0.62), (0.30, 0.62)]))
+    sea_cand = _mk("planar-face-sea", sea_poly)
+    native_loop_sea = _mk("vec-dxf-loop-sea", sea_poly)
+    solid_slab = _mk("planar-face-solid", ShapelyPolygon([(0.15, 0.15), (0.55, 0.15), (0.55, 0.45), (0.15, 0.45)]))
+
+    all_cands = [sea_cand, bay1, bay2, solid_slab]
+    assert _is_corridor_spillover_face(sea_cand, all_cands, hull) is True
+    assert _is_corridor_spillover_face(native_loop_sea, all_cands, hull) is False
+    assert _is_corridor_spillover_face(solid_slab, all_cands, hull) is False
+
+
+
 
 
 
