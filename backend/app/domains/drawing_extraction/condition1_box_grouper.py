@@ -2757,93 +2757,32 @@ def group_zones_by_elevation(
 group_polygons_by_level = group_zones_by_elevation
 
 
-def run_condition1_box_first_pipeline(
-    primary_drawing_path: Path | None,
-    plot_image_path: Path | None,
+def materialize_condition1_result(
+    *,
+    readings: list[BoxLevelReading],
+    poly_result: VectorPolygonizeResult,
     content: DrawingDocumentContent,
     plot_width_px: int,
     plot_height_px: int,
     natural_water_level_dmd: Decimal | None,
-    crop_box: PlotCropBox | None = None,
-    sheet_notes_text: str | None = None,
-    site_parameters: SiteParametersConfig | None = None,
-    skip_box_ocr: bool = False,
+    crop_box: PlotCropBox | None,
+    site_parameters: SiteParametersConfig | None,
+    datum_status: DatumStatus,
+    datum_offset: Decimal,
+    datum_rule_summary: str,
+    warnings: list[str],
+    unnumbered_discarded: int,
+    formula_summary: str | None = None,
+    anchors_count: int = 0,
+    preserve_lowest_confidence: bool = False,
 ) -> Condition1BoxGroupingResult:
-    """Execute the Universal 4-Stage Condition 1 Pipeline (Stages A -> B -> C -> D)."""
-    active_drawing_path = primary_drawing_path
-    dwg_bridge_warnings: list[str] = []
-    is_raw_dwg = False
-    if primary_drawing_path is not None and primary_drawing_path.suffix.lower() == ".dwg":
-        conv = convert_dwg_to_working_dxf(primary_drawing_path)
-        if conv.success and conv.working_dxf_path is not None:
-            active_drawing_path = conv.working_dxf_path
-            is_raw_dwg = False
-        else:
-            is_raw_dwg = True
-            dwg_bridge_warnings.append(conv.warning_message or DWG_CONVERTER_MISSING_WARNING)
+    """Shared Condition 1 Stage D output builder (reused identically by 1.1 and 1.2).
 
-    plot_bgr: np.ndarray | None = None
-    if not is_raw_dwg and plot_image_path is not None and plot_image_path.exists():
-        plot_bgr = cv2.imread(str(plot_image_path), cv2.IMREAD_COLOR)
-
-    # Stage B (Vector Pass): Run PyMuPDF `get_drawings()` / `ezdxf` + Shapely `polygonize()` once
-    vector_stage = extract_vector_stage_only(
-        primary_drawing_path=active_drawing_path,
-        crop_box=crop_box,
-    )
-
-    # Stage A: Number-First anchor & unique level discovery (Channels A + B + C)
-    (
-        anchors,
-        tag_bboxes,
-        datum_status,
-        datum_offset,
-        datum_rule_summary,
-        warnings,
-    ) = extract_universal_elevation_anchors(
-        content=content,
-        plot_bgr=plot_bgr,
-        drawing_primitives_count=vector_stage.drawing_primitives_count,
-        sheet_notes_text=sheet_notes_text,
-        site_parameters=site_parameters,
-        skip_tile_ocr=skip_box_ocr or is_raw_dwg,
-        cad_path=active_drawing_path if not is_raw_dwg else None,
-        crop_box=crop_box,
-    )
-    if dwg_bridge_warnings:
-        warnings = [*dwg_bridge_warnings, *warnings]
-
-    # Stage B (Finalize): Merge erased-text OpenCV contours, lock shoring hull, partition planar faces & hard-clip
-    poly_result = merge_raster_contours_into_candidates(
-        vector_result=vector_stage,
-        plot_bgr=plot_bgr,
-        tag_bboxes=tag_bboxes,
-        anchor_points=[(a.x_ratio, a.y_ratio) for a in anchors],
-    )
-
-    # Stage B.5 (Plan 2): Snap exterior/edge CAD LEADER, MLEADER & pointer-LINE callouts to arrowhead tips
-    pointer_vectors: list[DxfPointerVector] = []
-    if not is_raw_dwg and active_drawing_path is not None and active_drawing_path.suffix.lower() in {".dxf", ".dwg"}:
-        pointer_vectors = extract_dxf_pointer_vectors(active_drawing_path, crop_box=crop_box)
-        if pointer_vectors:
-            anchors, _snapped_leaders = resolve_leader_tip_anchors(
-                anchors=anchors,
-                pointer_vectors=pointer_vectors,
-                candidates=poly_result.candidates,
-                shoring_hull=poly_result.outer_perimeter,
-                tag_bboxes=tag_bboxes,
-            )
-
-    # Stage C: Smallest enclosing CAD polygon containment (`Point.within(Polygon)`) + leader/bbox recovery
-    readings, unnumbered_discarded = assign_anchors_to_smallest_enclosing_polygons(
-        anchors=anchors,
-        poly_result=poly_result,
-        plot_bgr=plot_bgr,
-        tag_bboxes=tag_bboxes,
-        pointer_vectors=pointer_vectors,
-    )
-
-    # Stage D: Exact ±0.01 m value-equivalence grouping & 24-color palette assignment
+    Groups readings within `±0.01 m` Decimal tolerance, calibrates real-world `m²`/`m` dimensions
+    (honoring Stage 1A `plot_area_sqm`), builds `UniqueLevel[]`/`PlotZone[]`/`LevelPin[]`,
+    resolves parent-child polygon nesting subtraction (`outer.difference(inner)`), computes
+    collision-free callout pills, and attaches net area metrics to every level.
+    """
     buckets = group_zones_by_elevation(readings, tolerance_m=LEVEL_MERGE_TOLERANCE_M)
 
     # Calibrate real-world viewport meters (honoring Stage 1A plot_area_sqm when configured)
@@ -2997,6 +2936,27 @@ def run_condition1_box_first_pipeline(
         primary_r = bucket.readings[0]
         drawdown = compute_required_drawdown_m(natural_water_level_dmd, bucket.excavation_level_dmd)
         tag_summary = ", ".join(unique_tags)[:160] or f"Grouped Zones ({len(bucket.readings)})"
+        # Condition 1.2 preserves LOW/MEDIUM confidence flags across zones; Condition 1.1 matches
+        # baseline 06719ad (`primary_r.confidence`).
+        if preserve_lowest_confidence:
+            level_conf = (
+                ConfidenceLevel.LOW
+                if any(r.confidence == ConfidenceLevel.LOW for r in bucket.readings)
+                else ConfidenceLevel.MEDIUM
+                if any(r.confidence == ConfidenceLevel.MEDIUM for r in bucket.readings)
+                else primary_r.confidence
+            )
+            needs_rev = (
+                natural_water_level_dmd is None
+                or datum_status == DatumStatus.UNSPECIFIED_CHECK_OFFSET
+                or level_conf == ConfidenceLevel.LOW
+            )
+        else:
+            level_conf = primary_r.confidence
+            needs_rev = (
+                natural_water_level_dmd is None
+                or datum_status == DatumStatus.UNSPECIFIED_CHECK_OFFSET
+            )
         levels.append(
             UniqueLevel(
                 level_id=bucket.level_id,
@@ -3013,11 +2973,8 @@ def run_condition1_box_first_pipeline(
                 zone_ids=[],
                 zones_count=0,
                 net_area_sqm=Decimal("0.00"),
-                confidence=primary_r.confidence,
-                needs_review=(
-                    natural_water_level_dmd is None
-                    or datum_status == DatumStatus.UNSPECIFIED_CHECK_OFFSET
-                ),
+                confidence=level_conf,
+                needs_review=needs_rev,
                 formula_audit=(
                     f"Grouped {len(bucket.readings)} structural zone(s) at {bucket.excavation_level_dmd:+.2f} m DMD "
                     f"(Raw {bucket.raw_elevation_m:+.2f}, Offset {bucket.datum_offset_m:+.2f})"
@@ -3030,8 +2987,8 @@ def run_condition1_box_first_pipeline(
     resolved_zones = compute_collision_free_labels(resolved_zones, force_recompute=True)
     enriched_levels = attach_zone_metrics_to_levels(levels, resolved_zones)
 
-    formula_summary = (
-        f"Condition 1 (Vector-Polygonize + Smallest Enclosing Containment): Extracted {len(anchors)} "
+    resolved_summary = formula_summary or (
+        f"Condition 1 (Vector-Polygonize + Smallest Enclosing Containment): Extracted {anchors_count} "
         f"elevation anchor(s), reconstructed {poly_result.vector_polygons_count} vector CAD polygon(s), "
         f"and grouped {len(resolved_zones)} zone(s) into {len(enriched_levels)} unique level(s)."
     )
@@ -3045,9 +3002,113 @@ def run_condition1_box_first_pipeline(
         datum_status=datum_status,
         datum_offset_m=datum_offset,
         datum_rule_summary=datum_rule_summary,
-        formula_summary=formula_summary,
+        formula_summary=resolved_summary,
         warnings=warnings,
         total_interior_boxes_detected=len(poly_result.candidates),
         unnumbered_boxes_discarded=unnumbered_discarded,
         vector_polygons_reconstructed=poly_result.vector_polygons_count,
+    )
+
+
+def run_condition1_box_first_pipeline(
+    primary_drawing_path: Path | None,
+    plot_image_path: Path | None,
+    content: DrawingDocumentContent,
+    plot_width_px: int,
+    plot_height_px: int,
+    natural_water_level_dmd: Decimal | None,
+    crop_box: PlotCropBox | None = None,
+    sheet_notes_text: str | None = None,
+    site_parameters: SiteParametersConfig | None = None,
+    skip_box_ocr: bool = False,
+) -> Condition1BoxGroupingResult:
+    """Execute the Universal 4-Stage Condition 1.1 Pipeline (Stages A -> B -> C -> D)."""
+    active_drawing_path = primary_drawing_path
+    dwg_bridge_warnings: list[str] = []
+    is_raw_dwg = False
+    if primary_drawing_path is not None and primary_drawing_path.suffix.lower() == ".dwg":
+        conv = convert_dwg_to_working_dxf(primary_drawing_path)
+        if conv.success and conv.working_dxf_path is not None:
+            active_drawing_path = conv.working_dxf_path
+            is_raw_dwg = False
+        else:
+            is_raw_dwg = True
+            dwg_bridge_warnings.append(conv.warning_message or DWG_CONVERTER_MISSING_WARNING)
+
+    plot_bgr: np.ndarray | None = None
+    if not is_raw_dwg and plot_image_path is not None and plot_image_path.exists():
+        plot_bgr = cv2.imread(str(plot_image_path), cv2.IMREAD_COLOR)
+
+    # Stage B (Vector Pass): Run PyMuPDF `get_drawings()` / `ezdxf` + Shapely `polygonize()` once
+    vector_stage = extract_vector_stage_only(
+        primary_drawing_path=active_drawing_path,
+        crop_box=crop_box,
+    )
+
+    # Stage A: Number-First anchor & unique level discovery (Channels A + B + C)
+    (
+        anchors,
+        tag_bboxes,
+        datum_status,
+        datum_offset,
+        datum_rule_summary,
+        warnings,
+    ) = extract_universal_elevation_anchors(
+        content=content,
+        plot_bgr=plot_bgr,
+        drawing_primitives_count=vector_stage.drawing_primitives_count,
+        sheet_notes_text=sheet_notes_text,
+        site_parameters=site_parameters,
+        skip_tile_ocr=skip_box_ocr or is_raw_dwg,
+        cad_path=active_drawing_path if not is_raw_dwg else None,
+        crop_box=crop_box,
+    )
+    if dwg_bridge_warnings:
+        warnings = [*dwg_bridge_warnings, *warnings]
+
+    # Stage B (Finalize): Merge erased-text OpenCV contours, lock shoring hull, partition planar faces & hard-clip
+    poly_result = merge_raster_contours_into_candidates(
+        vector_result=vector_stage,
+        plot_bgr=plot_bgr,
+        tag_bboxes=tag_bboxes,
+        anchor_points=[(a.x_ratio, a.y_ratio) for a in anchors],
+    )
+
+    # Stage B.5 (Plan 2): Snap exterior/edge CAD LEADER, MLEADER & pointer-LINE callouts to arrowhead tips
+    pointer_vectors: list[DxfPointerVector] = []
+    if not is_raw_dwg and active_drawing_path is not None and active_drawing_path.suffix.lower() in {".dxf", ".dwg"}:
+        pointer_vectors = extract_dxf_pointer_vectors(active_drawing_path, crop_box=crop_box)
+        if pointer_vectors:
+            anchors, _snapped_leaders = resolve_leader_tip_anchors(
+                anchors=anchors,
+                pointer_vectors=pointer_vectors,
+                candidates=poly_result.candidates,
+                shoring_hull=poly_result.outer_perimeter,
+                tag_bboxes=tag_bboxes,
+            )
+
+    # Stage C: Smallest enclosing CAD polygon containment (`Point.within(Polygon)`) + leader/bbox recovery
+    readings, unnumbered_discarded = assign_anchors_to_smallest_enclosing_polygons(
+        anchors=anchors,
+        poly_result=poly_result,
+        plot_bgr=plot_bgr,
+        tag_bboxes=tag_bboxes,
+        pointer_vectors=pointer_vectors,
+    )
+
+    return materialize_condition1_result(
+        readings=readings,
+        poly_result=poly_result,
+        content=content,
+        plot_width_px=plot_width_px,
+        plot_height_px=plot_height_px,
+        natural_water_level_dmd=natural_water_level_dmd,
+        crop_box=crop_box,
+        site_parameters=site_parameters,
+        datum_status=datum_status,
+        datum_offset=datum_offset,
+        datum_rule_summary=datum_rule_summary,
+        warnings=warnings,
+        unnumbered_discarded=unnumbered_discarded,
+        anchors_count=len(anchors),
     )

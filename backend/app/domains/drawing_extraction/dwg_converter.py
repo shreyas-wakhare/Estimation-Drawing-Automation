@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -239,13 +240,14 @@ def convert_dwg_to_working_dxf(
             warning_message=DWG_CONVERTER_MISSING_WARNING,
         )
 
-    # Isolate a fresh copy of the original .dwg so originals/ is never touched
-    job_dir = target_dir / f"conv_{uuid4().hex[:8]}"
+    # Isolate a fresh copy of the original .dwg in a clean system temp directory (free of spaces or
+    # parentheses that can trip AutoCAD Core Console scripts) so originals/ is never touched.
+    job_dir = Path(tempfile.mkdtemp(prefix="dwex_dwg_"))
     in_dir = job_dir / "in"
     out_dir = job_dir / "out"
     in_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    isolated_copy = in_dir / original_dwg_path.name
+    isolated_copy = in_dir / "source.dwg"
 
     try:
         shutil.copy2(original_dwg_path, isolated_copy)
@@ -254,7 +256,7 @@ def convert_dwg_to_working_dxf(
 
         # Priority 1: ODA File Converter (ACAD2018 ASCII DXF, 1:1 WCS)
         if oda_bin is not None:
-            converted_dxf = _run_oda_conversion(oda_bin, in_dir, out_dir, original_dwg_path.stem)
+            converted_dxf = _run_oda_conversion(oda_bin, in_dir, out_dir, isolated_copy.stem)
             if converted_dxf is not None:
                 engine_used = "ODA_LOSSLESS_DXF"
 

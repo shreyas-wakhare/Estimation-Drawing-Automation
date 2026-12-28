@@ -97,6 +97,7 @@ class DetectionSource(str, Enum):
     OCR_TILE = "OCR_TILE"
     SHEET_NOTE = "SHEET_NOTE"
     ENGINEER_PIN = "ENGINEER_PIN"
+    LEGEND_SWATCH = "LEGEND_SWATCH"
 
 
 class DrawingExtractionMode(str, Enum):
@@ -121,6 +122,45 @@ class ExtractionCondition(str, Enum):
     CONDITION_1_DIRECT = "CONDITION_1_DIRECT"
     CONDITION_2_PILE_CAP = "CONDITION_2_PILE_CAP"
     CONDITION_3_FOUNDATION_BOF = "CONDITION_3_FOUNDATION_BOF"
+
+
+class Condition1SubMode(str, Enum):
+    """Sub-mode under Condition 1 (Direct Excavation Levels).
+
+    - `CONDITION_1_1_DIRECT_LABELS` (`1.1`): Default baseline reading direct callouts on the plot.
+    - `CONDITION_1_2_LEGEND_SWATCH` (`1.2`): Embedded legend table swatches matched to plot fills/patterns.
+    - `CONDITION_1_3_RESERVED` (`1.3`): Clean contract placeholder reserved for upcoming Condition 1.3.
+    """
+
+    CONDITION_1_1_DIRECT_LABELS = "CONDITION_1_1_DIRECT_LABELS"
+    CONDITION_1_2_LEGEND_SWATCH = "CONDITION_1_2_LEGEND_SWATCH"
+    CONDITION_1_3_RESERVED = "CONDITION_1_3_RESERVED"
+
+
+_CONDITION1_SUBMODE_ALIASES: dict[str, Condition1SubMode] = {
+    "1.1": Condition1SubMode.CONDITION_1_1_DIRECT_LABELS,
+    "condition_1_1": Condition1SubMode.CONDITION_1_1_DIRECT_LABELS,
+    "direct_labels": Condition1SubMode.CONDITION_1_1_DIRECT_LABELS,
+    "condition_1_1_direct_labels": Condition1SubMode.CONDITION_1_1_DIRECT_LABELS,
+    "1.2": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
+    "condition_1_2": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
+    "legend_swatch": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
+    "condition_1_2_legend_swatch": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
+    "1.3": Condition1SubMode.CONDITION_1_3_RESERVED,
+    "condition_1_3": Condition1SubMode.CONDITION_1_3_RESERVED,
+    "condition_1_3_reserved": Condition1SubMode.CONDITION_1_3_RESERVED,
+}
+
+
+def _normalize_condition1_sub_mode(value: object) -> object:
+    """Allow concise sub-mode aliases ('1.1', '1.2', '1.3') alongside canonical enum names."""
+    if value is None or isinstance(value, Condition1SubMode):
+        return value
+    if isinstance(value, str):
+        key = value.strip().lower().replace("-", "_").replace(" ", "_")
+        if key in _CONDITION1_SUBMODE_ALIASES:
+            return _CONDITION1_SUBMODE_ALIASES[key]
+    return value
 
 
 EXTRACTION_CONDITION_TO_MODE: dict[ExtractionCondition, DrawingExtractionMode] = {
@@ -351,6 +391,12 @@ class ExtractionRequest(BaseModel):
     """Optional Stage 2 extraction trigger payload."""
 
     extraction_mode: DrawingExtractionMode | None = None
+    condition1_sub_mode: Condition1SubMode | None = None
+
+    @field_validator("condition1_sub_mode", mode="before")
+    @classmethod
+    def _coerce_sub_mode(cls, value: object) -> object:
+        return _normalize_condition1_sub_mode(value)
 
 
 # ---------------------------------------------------------------------------
@@ -634,8 +680,16 @@ class SiteParametersRequest(BaseModel):
     plot_width_m: MeterDecimal | None = Field(default=None, gt=Decimal("0"))
     plot_area_sqm: MeterDecimal | None = Field(default=None, gt=Decimal("0"))
     extraction_condition: ExtractionCondition = ExtractionCondition.CONDITION_1_DIRECT
+    condition1_sub_mode: Condition1SubMode = Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
     default_pile_cap_depth_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
     default_pcc_thickness_m: MeterDecimal = Field(default=Decimal("0.10"), ge=Decimal("0"))
+
+    @field_validator("condition1_sub_mode", mode="before")
+    @classmethod
+    def _coerce_condition1_sub_mode(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+        return _normalize_condition1_sub_mode(value)
 
     @model_validator(mode="after")
     def _normalize_parameters(self) -> SiteParametersRequest:

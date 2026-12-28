@@ -55,6 +55,7 @@ from app.schemas.canonical import (
     EXTRACTION_CONDITION_TO_MODE,
     ApplyDatumOffsetRequest,
     ApproveLevelsPayload,
+    Condition1SubMode,
     ConfidenceLevel,
     CropPlotRequest,
     DatumStatus,
@@ -128,6 +129,24 @@ def _parse_site_parameters(
         return SiteParametersConfig.model_validate_json(state.site_parameters_json)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _is_condition1_2_mode(
+    site_params: SiteParametersConfig | None,
+    sub_mode_override: Condition1SubMode | None = None,
+) -> bool:
+    """Return True strictly when Condition 1.2 (Embedded Swatch + Level Table) is active.
+
+    Keeps Condition 1.1 (Direct Labels) and Conditions 2/3 completely isolated on the
+    exact `06719ad` baseline layout isolation and DXF rendering pipeline.
+    """
+    if sub_mode_override is not None:
+        return sub_mode_override == Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH
+    return (
+        site_params is not None
+        and site_params.extraction_condition == ExtractionCondition.CONDITION_1_DIRECT
+        and site_params.condition1_sub_mode == Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH
+    )
 
 
 def save_site_parameters(
@@ -312,6 +331,7 @@ def upload_documents(
         )
 
     # 2. Save Plot / Structural Drawings (PDF, DXF, or AutoCAD DWG)
+    is_c12_upload = _is_condition1_2_mode(_parse_site_parameters(state))
     preview_rendered = False
     for filename, content_type, content in structural_uploads:
         (
@@ -355,7 +375,10 @@ def upload_documents(
             if not preview_rendered:
                 active_for_layout = dwg_result.converted_dxf_path
                 if active_for_layout is not None and active_for_layout.exists():
-                    layout = analyze_sheet_layout(active_for_layout)
+                    layout = analyze_sheet_layout(
+                        active_for_layout,
+                        legend_swatch_mode=is_c12_upload,
+                    )
                     state.plot_crop_box_json = layout.plot_crop_box.model_dump_json()
                     state.has_right_side_notes = layout.has_right_side_notes
                     state.sheet_notes_text = layout.sheet_notes_text
@@ -373,6 +396,7 @@ def upload_documents(
                     file_size_bytes=len(content),
                     dwg_result=dwg_result,
                     crop_box=active_crop,
+                    legend_swatch_mode=is_c12_upload,
                 )
                 state.plot_base_filename = base_png_path.name
                 state.plot_image_width_px = width_px
@@ -385,7 +409,7 @@ def upload_documents(
             integrity_verified = dxf_audit.is_valid
             integrity_notes = dxf_audit.summary_note
             if not preview_rendered:
-                layout = analyze_sheet_layout(saved_path)
+                layout = analyze_sheet_layout(saved_path, legend_swatch_mode=is_c12_upload)
                 state.plot_crop_box_json = layout.plot_crop_box.model_dump_json()
                 state.has_right_side_notes = layout.has_right_side_notes
                 state.sheet_notes_text = layout.sheet_notes_text
@@ -393,14 +417,20 @@ def upload_documents(
                     source_path=saved_path,
                     estimation_id=estimation_id,
                     crop_box=layout.plot_crop_box,
+                    legend_swatch_mode=is_c12_upload,
                 )
                 state.plot_base_filename = base_png_path.name
                 state.plot_image_width_px = width_px
                 state.plot_image_height_px = height_px
                 preview_rendered = True
         else:
+            if ext in {".png", ".jpg", ".jpeg"}:
+                conversion_engine = "RASTER_IMAGE_NATIVE"
+                integrity_notes = (
+                    "Original raster drawing preserved byte-for-byte with SHA-256 verification."
+                )
             if not preview_rendered:
-                layout = analyze_sheet_layout(saved_path)
+                layout = analyze_sheet_layout(saved_path, legend_swatch_mode=is_c12_upload)
                 state.plot_crop_box_json = layout.plot_crop_box.model_dump_json()
                 state.has_right_side_notes = layout.has_right_side_notes
                 state.sheet_notes_text = layout.sheet_notes_text
@@ -408,6 +438,7 @@ def upload_documents(
                     source_path=saved_path,
                     estimation_id=estimation_id,
                     crop_box=layout.plot_crop_box,
+                    legend_swatch_mode=is_c12_upload,
                 )
                 state.plot_base_filename = base_png_path.name
                 state.plot_image_width_px = width_px
@@ -502,6 +533,7 @@ def delete_document(db: Session, estimation_id: str, document_id: str) -> Docume
     state = _get_or_create_workspace_state(db, estimation_id)
     plot_base_path = get_estimation_dir(estimation_id, create=False) / "plot_base.png"
     if remaining_drawings:
+        is_c12_del = _is_condition1_2_mode(_parse_site_parameters(state))
         first_rec = remaining_drawings[0]
         first_path = _resolve_active_drawing_path(estimation_id, first_rec)
         if first_path.exists():
@@ -519,9 +551,10 @@ def delete_document(db: Session, estimation_id: str, document_id: str) -> Docume
                     original_filename=first_rec.original_filename,
                     file_size_bytes=first_rec.file_size_bytes,
                     dwg_result=dwg_res,
+                    legend_swatch_mode=is_c12_del,
                 )
             else:
-                layout = analyze_sheet_layout(first_path)
+                layout = analyze_sheet_layout(first_path, legend_swatch_mode=is_c12_del)
                 state.plot_crop_box_json = layout.plot_crop_box.model_dump_json()
                 state.has_right_side_notes = layout.has_right_side_notes
                 state.sheet_notes_text = layout.sheet_notes_text
@@ -529,6 +562,7 @@ def delete_document(db: Session, estimation_id: str, document_id: str) -> Docume
                     source_path=first_path,
                     estimation_id=estimation_id,
                     crop_box=layout.plot_crop_box,
+                    legend_swatch_mode=is_c12_del,
                 )
             state.plot_base_filename = base_png.name
             state.plot_image_width_px = w_px
@@ -562,6 +596,7 @@ def run_extraction(
     db: Session,
     estimation_id: str,
     extraction_mode_override: DrawingExtractionMode | None = None,
+    condition1_sub_mode_override: Condition1SubMode | None = None,
 ) -> EstimationWorkspace:
     """Execute the full Stage 2 Soil + 3-Condition Drawing + Polygon Detection pipeline."""
     est = get_estimation_record(db, estimation_id)
@@ -631,6 +666,18 @@ def run_extraction(
     router_engine = DrawingExtractionRouter()
 
     if drawing_paths:
+        # Resolve Condition 1 sub-mode up front so Condition 1.1 stays 100% on baseline 06719ad
+        # layout isolation & DXF rendering while Condition 1.2 opts into hatch/multi-zone framing.
+        active_c1_sub_mode = (
+            condition1_sub_mode_override
+            or (
+                site_params.condition1_sub_mode
+                if site_params is not None
+                else Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+            )
+        )
+        is_c12_extract = _is_condition1_2_mode(site_params, condition1_sub_mode_override)
+
         active_crop_box = _parse_crop_box(state)
         plot_base_path = get_estimation_dir(estimation_id, create=True) / "plot_base.png"
 
@@ -647,7 +694,10 @@ def run_extraction(
             and not state.has_right_side_notes
             and drawing_paths[0].suffix.lower() in {".pdf", ".dxf"}
         ):
-            fresh_layout = analyze_sheet_layout(drawing_paths[0])
+            fresh_layout = analyze_sheet_layout(
+                drawing_paths[0],
+                legend_swatch_mode=is_c12_extract,
+            )
             if fresh_layout.has_right_side_notes or (
                 fresh_layout.plot_crop_box.x_max - fresh_layout.plot_crop_box.x_min < 0.98
                 or fresh_layout.plot_crop_box.y_max - fresh_layout.plot_crop_box.y_min < 0.98
@@ -677,25 +727,28 @@ def run_extraction(
                     file_size_bytes=first_rec.file_size_bytes,
                     dwg_result=dwg_res,
                     crop_box=active_crop_box,
+                    legend_swatch_mode=is_c12_extract,
                 )
             else:
                 rendered_path, w_px, h_px = render_cropped_high_dpi_plot_base(
                     source_path=drawing_paths[0],
                     estimation_id=estimation_id,
                     crop_box=active_crop_box,
+                    legend_swatch_mode=is_c12_extract,
                 )
             state.plot_base_filename = rendered_path.name
             state.plot_image_width_px = w_px
             state.plot_image_height_px = h_px
 
-        # Condition 1 (CONDITION_1_DIRECT): Execute Box-First Polygon Detection ->
-        # Inside-Box Number Reading -> Same-Number Grouping -> Unique Group Color Assignment
+        # Condition 1 (CONDITION_1_DIRECT): Route cleanly across sub-modes
+        # (`1.1` Direct Labels baseline, `1.2` Embedded Legend Swatch Matcher, `1.3` Reserved).
         use_condition1_box_first = (
             (
                 site_params is not None
                 and site_params.extraction_condition == ExtractionCondition.CONDITION_1_DIRECT
             )
             or requested_mode == DrawingExtractionMode.DIRECT_EXCAVATION
+            or condition1_sub_mode_override is not None
         )
         used_box_first_result = False
 
@@ -709,8 +762,12 @@ def run_extraction(
                 primary_crop_box=active_crop_box,
                 sheet_notes_text=state.sheet_notes_text,
                 site_parameters=site_params,
+                condition1_sub_mode=active_c1_sub_mode,
             )
-            if box_result.levels:
+            is_non_baseline_submode = (
+                active_c1_sub_mode != Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+            )
+            if box_result.levels or is_non_baseline_submode:
                 detected_mode = DrawingExtractionMode.DIRECT_EXCAVATION
                 formula_summary = box_result.formula_summary
                 warnings.extend(box_result.warnings)
@@ -1012,12 +1069,13 @@ def crop_plot(
     if not active_path.exists():
         raise DocumentNotFoundError("Primary drawing source file is missing from storage.")
 
+    is_c12_crop = _is_condition1_2_mode(_parse_site_parameters(state))
     old_crop = _parse_crop_box(state)
     if payload.reset_full:
         new_crop = PlotCropBox(x_min=0.0, y_min=0.0, x_max=1.0, y_max=1.0)
     elif payload.auto_isolate:
         if active_path.suffix.lower() in {".pdf", ".dxf"}:
-            layout = analyze_sheet_layout(active_path)
+            layout = analyze_sheet_layout(active_path, legend_swatch_mode=is_c12_crop)
             new_crop = layout.plot_crop_box
             state.has_right_side_notes = layout.has_right_side_notes
             state.sheet_notes_text = layout.sheet_notes_text
@@ -1051,12 +1109,14 @@ def crop_plot(
             file_size_bytes=primary_rec.file_size_bytes,
             dwg_result=dwg_res,
             crop_box=new_crop,
+            legend_swatch_mode=is_c12_crop,
         )
     else:
         base_png, w_px, h_px = render_cropped_high_dpi_plot_base(
             source_path=active_path,
             estimation_id=estimation_id,
             crop_box=new_crop,
+            legend_swatch_mode=is_c12_crop,
         )
 
     # Keep any existing Stage 2/3/4 PlotZones 1:1 synchronized with the new crop frame

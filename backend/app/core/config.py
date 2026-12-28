@@ -25,7 +25,9 @@ ALLOWED_STAMP_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg"})
 ALLOWED_STAMP_MIME_TYPES: frozenset[str] = frozenset({"image/png", "image/jpeg"})
 MAX_STAMP_SIZE_BYTES: int = 5 * 1024 * 1024  # 5 MB
 
-ALLOWED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".dxf", ".dwg"})
+ALLOWED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
+    {".pdf", ".dxf", ".dwg", ".png", ".jpg", ".jpeg"}
+)
 ALLOWED_DOCUMENT_MIME_TYPES: frozenset[str] = frozenset(
     {
         "application/pdf",
@@ -36,6 +38,8 @@ ALLOWED_DOCUMENT_MIME_TYPES: frozenset[str] = frozenset(
         "application/dwg",
         "image/vnd.dwg",
         "image/x-dwg",
+        "image/png",
+        "image/jpeg",
         "text/plain",
         "application/octet-stream",
     }

@@ -168,6 +168,7 @@ def run_extraction_endpoint(
             db=db,
             estimation_id=estimation_id,
             extraction_mode_override=payload.extraction_mode if payload else None,
+            condition1_sub_mode_override=payload.condition1_sub_mode if payload else None,
         )
     except EstimationNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

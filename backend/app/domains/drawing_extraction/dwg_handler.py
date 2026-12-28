@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
@@ -421,69 +422,72 @@ def process_uploaded_dwg(
     )[1]
 
     working_root = get_estimation_working_converted_dir(estimation_id, create=True)
-    job_dir = working_root / f"dwg_{uuid4().hex[:8]}"
+    # Run external CAD converters inside a short, space/parenthesis-free system temp folder
+    # with a short safe filename so Windows MAX_PATH (260 chars) & AutoCAD scripts never fail.
+    job_dir = Path(tempfile.mkdtemp(prefix="dwex_dwg_"))
     in_dir = job_dir / "in"
     out_dir = job_dir / "out"
     in_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Copy original `.dwg` into isolated working directory; original vault file is untouched
-    isolated_copy = in_dir / original_dwg_path.name
+    isolated_copy = in_dir / "source.dwg"
     shutil.copy2(original_dwg_path, isolated_copy)
 
     converted_dxf: Path | None = None
     engine_used: str | None = None
 
-    # Priority 1: AutoCAD Core Console
-    accore_bin = _find_accoreconsole()
-    if accore_bin is not None:
-        converted_dxf = _try_convert_with_accoreconsole(accore_bin, isolated_copy, out_dir)
-        if converted_dxf is not None:
-            engine_used = "AUTOCAD_CORE_CONSOLE"
-
-    # Priority 2: ODA File Converter
-    if converted_dxf is None:
-        oda_bin = _find_oda_converter()
-        if oda_bin is not None:
-            converted_dxf = _try_convert_with_oda(oda_bin, in_dir, out_dir, isolated_copy.stem)
+    try:
+        # Priority 1: AutoCAD Core Console
+        accore_bin = _find_accoreconsole()
+        if accore_bin is not None:
+            converted_dxf = _try_convert_with_accoreconsole(accore_bin, isolated_copy, out_dir)
             if converted_dxf is not None:
-                engine_used = "ODA_LOSSLESS_DXF"
+                engine_used = "AUTOCAD_CORE_CONSOLE"
 
-    # Priority 3: LibreDWG (dwg2dxf)
-    if converted_dxf is None:
-        dwg2dxf_bin = _find_libredwg_dwg2dxf()
-        if dwg2dxf_bin is not None:
-            converted_dxf = _try_convert_with_libredwg(dwg2dxf_bin, isolated_copy, out_dir)
-            if converted_dxf is not None:
-                engine_used = "LIBREDWG_DXF"
+        # Priority 2: ODA File Converter
+        if converted_dxf is None:
+            oda_bin = _find_oda_converter()
+            if oda_bin is not None:
+                converted_dxf = _try_convert_with_oda(oda_bin, in_dir, out_dir, isolated_copy.stem)
+                if converted_dxf is not None:
+                    engine_used = "ODA_LOSSLESS_DXF"
 
-    # Belt-and-suspenders immutability assertion on the untouched original `.dwg`
-    post_sha256 = compute_file_sha256_hex(original_dwg_path)
-    if post_sha256 != expected_sha256:
-        raise RuntimeError(
-            "CRITICAL INTEGRITY VIOLATION: Original .DWG SHA-256 changed during processing."
-        )
+        # Priority 3: LibreDWG (dwg2dxf)
+        if converted_dxf is None:
+            dwg2dxf_bin = _find_libredwg_dwg2dxf()
+            if dwg2dxf_bin is not None:
+                converted_dxf = _try_convert_with_libredwg(dwg2dxf_bin, isolated_copy, out_dir)
+                if converted_dxf is not None:
+                    engine_used = "LIBREDWG_DXF"
 
-    if converted_dxf is not None and engine_used is not None:
-        integrity = verify_dxf_geometry_integrity(converted_dxf)
-        if integrity.is_valid:
-            # Persist verified converted DXF directly inside working_converted/
-            final_dxf = working_root / f"{original_dwg_path.stem}.dxf"
-            shutil.copy2(converted_dxf, final_dxf)
-            shutil.rmtree(job_dir, ignore_errors=True)
-            return DwgProcessingResult(
-                dwg_version_code=dwg_version_code,
-                dwg_version_label=version_label,
-                sha256_checksum=expected_sha256,
-                conversion_status="LOSSLESS_VERIFIED",
-                conversion_engine=engine_used,
-                integrity_verified=True,
-                integrity_notes=f"{engine_used}: {integrity.summary_note}",
-                converted_dxf_path=final_dxf,
+        # Belt-and-suspenders immutability assertion on the untouched original `.dwg`
+        post_sha256 = compute_file_sha256_hex(original_dwg_path)
+        if post_sha256 != expected_sha256:
+            raise RuntimeError(
+                "CRITICAL INTEGRITY VIOLATION: Original .DWG SHA-256 changed during processing."
             )
 
-    # Clean up temporary working copy and enter safe read-only fallback
-    shutil.rmtree(job_dir, ignore_errors=True)
+        if converted_dxf is not None and engine_used is not None:
+            integrity = verify_dxf_geometry_integrity(converted_dxf)
+            if integrity.is_valid:
+                # Persist verified converted DXF directly inside working_converted/
+                final_dxf = working_root / f"{original_dwg_path.stem}.dxf"
+                shutil.copy2(converted_dxf, final_dxf)
+                return DwgProcessingResult(
+                    dwg_version_code=dwg_version_code,
+                    dwg_version_label=version_label,
+                    sha256_checksum=expected_sha256,
+                    conversion_status="LOSSLESS_VERIFIED",
+                    conversion_engine=engine_used,
+                    integrity_verified=True,
+                    integrity_notes=f"{engine_used}: {integrity.summary_note}",
+                    converted_dxf_path=final_dxf,
+                )
+    finally:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+    # Enter safe read-only fallback
     callouts = extract_readonly_dwg_text_callouts(original_dwg_path)
     return DwgProcessingResult(
         dwg_version_code=dwg_version_code,
@@ -505,6 +509,8 @@ def render_dwg_or_converted_preview(
     file_size_bytes: int,
     dwg_result: DwgProcessingResult,
     crop_box: PlotCropBox | None = None,
+    *,
+    legend_swatch_mode: bool = False,
 ) -> tuple[Path, int, int]:
     """Render `plot_base.png` at 2400px wide from verified lossless DXF or fallback status sheet."""
     active_crop = crop_box or PlotCropBox()
@@ -513,6 +519,7 @@ def render_dwg_or_converted_preview(
             source_path=dwg_result.converted_dxf_path,
             estimation_id=estimation_id,
             crop_box=active_crop,
+            legend_swatch_mode=legend_swatch_mode,
         )
     return render_dwg_fallback_status_png(
         estimation_id=estimation_id,

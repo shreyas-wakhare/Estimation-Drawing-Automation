@@ -59,6 +59,8 @@ function formatSourceBadge(source: string): { label: string; classes: string } {
       return { label: 'General Note', classes: 'bg-slate-100 text-slate-700 ring-slate-200' }
     case 'ENGINEER_PIN':
       return { label: 'Engineer Pin', classes: 'bg-emerald-50 text-emerald-800 ring-emerald-200' }
+    case 'LEGEND_SWATCH':
+      return { label: 'Legend Swatch', classes: 'bg-teal-50 text-teal-800 ring-teal-200' }
     default:
       return { label: source, classes: 'bg-slate-100 text-slate-700 ring-slate-200' }
   }

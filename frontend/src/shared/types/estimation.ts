@@ -46,6 +46,7 @@ export type DetectionSource =
   | 'OCR_TILE'
   | 'SHEET_NOTE'
   | 'ENGINEER_PIN'
+  | 'LEGEND_SWATCH'
 
 export type DrawingExtractionMode =
   | 'AUTO_DETECT'
@@ -60,6 +61,65 @@ export type ExtractionCondition =
   | 'CONDITION_2_PILE_CAP'
   | 'CONDITION_3_FOUNDATION_BOF'
 
+export type Condition1SubMode =
+  | 'CONDITION_1_1_DIRECT_LABELS'
+  | 'CONDITION_1_2_LEGEND_SWATCH'
+  | 'CONDITION_1_3_RESERVED'
+
+export const DEFAULT_CONDITION1_SUB_MODE: Condition1SubMode = 'CONDITION_1_1_DIRECT_LABELS'
+
+export interface Condition1SubModeMeta {
+  value: Condition1SubMode
+  code: '1.1' | '1.2' | '1.3'
+  label: string
+  badge: string
+  description: string
+  isReserved?: boolean
+}
+
+export const CONDITION1_SUB_MODE_OPTIONS: readonly Condition1SubModeMeta[] = [
+  {
+    value: 'CONDITION_1_1_DIRECT_LABELS',
+    code: '1.1',
+    label: '1.1',
+    badge: 'Default Baseline',
+    description:
+      'Reads direct excavation elevation callouts (-0.97, -5.50, EL., BOT. OF EXC.) printed directly on the plot.',
+  },
+  {
+    value: 'CONDITION_1_2_LEGEND_SWATCH',
+    code: '1.2',
+    label: '1.2(Embedded Swatch + Level Table)',
+    badge: 'Legend Matcher',
+    description:
+      'Reads embedded color/hatch swatches and excavation levels from the drawing legend table and maps matching plot zones.',
+  },
+  {
+    value: 'CONDITION_1_3_RESERVED',
+    code: '1.3',
+    label: '1.3(Auto Pattern Detection + Manual Level Input)',
+    badge: 'Upcoming',
+    description:
+      'Reserved contract for automatic fill/pattern clustering with manual civil engineer level assignment.',
+    isReserved: true,
+  },
+] as const
+
+export const CONDITION1_SUB_MODE_META: Record<Condition1SubMode, Condition1SubModeMeta> = {
+  CONDITION_1_1_DIRECT_LABELS: CONDITION1_SUB_MODE_OPTIONS[0],
+  CONDITION_1_2_LEGEND_SWATCH: CONDITION1_SUB_MODE_OPTIONS[1],
+  CONDITION_1_3_RESERVED: CONDITION1_SUB_MODE_OPTIONS[2],
+}
+
+export function getCondition1SubModeMeta(
+  subMode?: Condition1SubMode | null,
+): Condition1SubModeMeta {
+  if (subMode && subMode in CONDITION1_SUB_MODE_META) {
+    return CONDITION1_SUB_MODE_META[subMode]
+  }
+  return CONDITION1_SUB_MODE_META[DEFAULT_CONDITION1_SUB_MODE]
+}
+
 export interface SiteParametersRequest {
   datum_mode: SiteDatumMode
   datum_offset_m: string
@@ -70,12 +130,18 @@ export interface SiteParametersRequest {
   plot_width_m: string | null
   plot_area_sqm: string | null
   extraction_condition: ExtractionCondition
+  condition1_sub_mode: Condition1SubMode
   default_pile_cap_depth_m: string | null
   default_pcc_thickness_m: string
 }
 
 export interface SiteParametersConfig extends SiteParametersRequest {
   configured_at: string | null
+}
+
+export interface ExtractionRequest {
+  extraction_mode?: DrawingExtractionMode
+  condition1_sub_mode?: Condition1SubMode
 }
 
 export type ConfidenceLevel = 'HIGH' | 'MEDIUM' | 'LOW'
@@ -155,7 +221,7 @@ export interface UploadedDocument {
   category: 'soil_report' | 'structural_drawings'
   role: DocumentRole
   original_filename: string
-  file_format: 'PDF' | 'DXF' | 'DWG' | string
+  file_format: 'PDF' | 'DXF' | 'DWG' | 'PNG' | 'JPG' | 'JPEG' | string
   content_type: string
   file_size_bytes: number
   sha256_checksum: string

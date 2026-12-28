@@ -449,6 +449,11 @@ export function EngineerReviewPage({
         eglError={fieldErrors.egl}
         soil={workspace.soil}
         detectedMode={workspace.detected_mode}
+        condition1SubMode={
+          workspace.site_parameters?.extraction_condition === 'CONDITION_1_DIRECT'
+            ? workspace.site_parameters.condition1_sub_mode
+            : null
+        }
         formulaSummary={workspace.formula_summary}
         warnings={workspace.warnings}
         isApproved={workspace.is_engineer_approved}

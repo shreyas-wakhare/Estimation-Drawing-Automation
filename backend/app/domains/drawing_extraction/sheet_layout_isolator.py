@@ -300,6 +300,8 @@ def _extract_pdf_layout_primitives(
 
 def _extract_dxf_layout_primitives(
     dxf_path: Path,
+    *,
+    include_hatches: bool = False,
 ) -> tuple[list[_NormBBox], list[_NormTextItem], list[Decimal]]:
     """Collect normalized 1:1 WCS geometry bboxes, text items, and vertical dividers via `ezdxf`."""
     try:
@@ -369,6 +371,22 @@ def _extract_dxf_layout_primitives(
             cx_f, cy_f, r_f = float(entity.dxf.center.x), float(entity.dxf.center.y), float(entity.dxf.radius)
             pts = [(cx_f - r_f, cy_f - r_f), (cx_f + r_f, cy_f + r_f)]
             is_closed = True
+        elif kind == "HATCH" and include_hatches:
+            try:
+                for path in entity.paths:
+                    if hasattr(path, "vertices"):
+                        pts.extend([(float(v[0]), float(v[1])) for v in path.vertices])
+                    elif hasattr(path, "edges"):
+                        for ed in path.edges:
+                            if hasattr(ed, "start") and hasattr(ed, "end"):
+                                pts.append((float(ed.start[0]), float(ed.start[1])))
+                                pts.append((float(ed.end[0]), float(ed.end[1])))
+                            elif hasattr(ed, "center") and hasattr(ed, "radius"):
+                                cx_f, cy_f, r_f = float(ed.center[0]), float(ed.center[1]), float(ed.radius)
+                                pts.extend([(cx_f - r_f, cy_f - r_f), (cx_f + r_f, cy_f + r_f)])
+                is_closed = True
+            except Exception:  # noqa: BLE001
+                pts = []
 
         if len(pts) < 2:
             continue
@@ -407,6 +425,8 @@ def _detect_right_side_strip(
     vertical_dividers: list[tuple[Decimal, Decimal, Decimal]],
     geom_boxes: list[_NormBBox],
     content_bounds: tuple[Decimal, Decimal, Decimal, Decimal] | None = None,
+    *,
+    anchor_substantial_notes: bool = False,
 ) -> tuple[bool, Decimal | None, str | None]:
     """Detect right-side Notes & Title Block strip on BOTH selectable-text and SHX vector sheets."""
     if content_bounds is not None:
@@ -438,11 +458,20 @@ def _detect_right_side_strip(
             or (has_divider and len(right_texts) >= 2)
         )
         if is_full_sheet_strip:
-            strip_x_min = (
-                min(rel_dividers)
-                if rel_dividers
-                else max(right_x_abs, min(t.x0 for t in right_texts) - Decimal("0.01"))
-            )
+            if rel_dividers:
+                strip_x_min = min(rel_dividers)
+            elif anchor_substantial_notes:
+                # Condition 1.2 wide-plot guard: anchor the right-side strip at actual note/title-block
+                # lines rather than stray 1-2 char plot grid/zone labels extending slightly past x = 0.72.
+                substantial_notes = [
+                    t
+                    for t in right_texts
+                    if len(t.text.strip()) >= 8 or _RIGHT_NOTES_KEYWORD_RE.search(t.text)
+                ]
+                anchor_texts = substantial_notes if len(substantial_notes) >= 2 else right_texts
+                strip_x_min = max(right_x_abs, min(t.x0 for t in anchor_texts) - Decimal("0.01"))
+            else:
+                strip_x_min = max(right_x_abs, min(t.x0 for t in right_texts) - Decimal("0.01"))
             ordered_notes = sorted(
                 [t for t in text_items if t.x0 >= strip_x_min - Decimal("0.005")],
                 key=lambda item: (item.y0, item.x0),
@@ -542,14 +571,27 @@ def _cluster_plot_geometry(
     return results
 
 
-def analyze_sheet_layout(source_path: Path) -> SheetLayoutAnalysis:
-    """Analyze a PDF or DXF drawing to isolate the Main Plot Plan and extract right-side notes."""
+def analyze_sheet_layout(
+    source_path: Path,
+    *,
+    legend_swatch_mode: bool = False,
+) -> SheetLayoutAnalysis:
+    """Analyze a PDF or DXF drawing to isolate the Main Plot Plan and extract right-side notes.
+
+    When `legend_swatch_mode=False` (default, Condition 1.1 baseline & Conditions 2/3), runs the
+    exact `06719ad` layout isolation without DXF HATCH cluster inclusion or multi-cluster union.
+    When `legend_swatch_mode=True` (Condition 1.2 only), includes DXF HATCH footprints, anchors
+    wide-plot right strips on substantial notes, and frames multi-zone plots cleanly.
+    """
     ext = source_path.suffix.lower()
     content_bounds: tuple[Decimal, Decimal, Decimal, Decimal] | None = None
     if ext == ".pdf":
         geom_boxes, text_items, dividers, content_bounds = _extract_pdf_layout_primitives(source_path)
     elif ext == ".dxf":
-        geom_boxes, text_items, dxf_dividers_x = _extract_dxf_layout_primitives(source_path)
+        geom_boxes, text_items, dxf_dividers_x = _extract_dxf_layout_primitives(
+            source_path,
+            include_hatches=legend_swatch_mode,
+        )
         dividers = [(dx, Decimal("0.0"), Decimal("1.0")) for dx in dxf_dividers_x]
     else:
         return SheetLayoutAnalysis(
@@ -564,6 +606,7 @@ def analyze_sheet_layout(source_path: Path) -> SheetLayoutAnalysis:
         vertical_dividers=dividers,
         geom_boxes=geom_boxes,
         content_bounds=content_bounds,
+        anchor_substantial_notes=legend_swatch_mode,
     )
     plot_x_limit = (strip_x_min - Decimal("0.003")) if (has_right_notes and strip_x_min) else Decimal("1.0")
 
@@ -599,16 +642,28 @@ def analyze_sheet_layout(source_path: Path) -> SheetLayoutAnalysis:
             cluster_count=0,
         )
 
-    # Score clusters to pick Primary Plot Plan (favors largest closed site footprint,
-    # penalizes detached section detail strips labeled "SECTION A-A", "DETAIL 1", etc.)
-    def _cluster_score(item: tuple[_NormBBox, int, Decimal, int]) -> Decimal:
-        cbox, count, max_closed, sec_hits = item
-        base = max_closed * Decimal("4.5") + cbox.area * Decimal("1.8")
-        entity_bonus = Decimal(min(count, 250)) * Decimal("0.0006")
-        section_penalty = Decimal(sec_hits) * Decimal("0.08")
-        return base + entity_bonus - section_penalty
+    # Condition 1.2 multi-zone framing: when a legend-swatch sheet has a right-side legend/notes
+    # strip and ZERO detached section/detail cuts, frame the union of all plot blocks inside
+    # [0, plot_x_limit] so disconnected hatched zones aren't over-cropped down to a single block.
+    if legend_swatch_mode and has_right_notes and not has_section_clusters and len(clusters) > 1:
+        best_cluster = _NormBBox(
+            x0=min(c[0].x0 for c in clusters),
+            y0=min(c[0].y0 for c in clusters),
+            x1=max(c[0].x1 for c in clusters),
+            y1=max(c[0].y1 for c in clusters),
+            is_closed_shape=True,
+        )
+    else:
+        # Score clusters to pick Primary Plot Plan (favors largest closed site footprint,
+        # penalizes detached section detail strips labeled "SECTION A-A", "DETAIL 1", etc.)
+        def _cluster_score(item: tuple[_NormBBox, int, Decimal, int]) -> Decimal:
+            cbox, count, max_closed, sec_hits = item
+            base = max_closed * Decimal("4.5") + cbox.area * Decimal("1.8")
+            entity_bonus = Decimal(min(count, 250)) * Decimal("0.0006")
+            section_penalty = Decimal(sec_hits) * Decimal("0.08")
+            return base + entity_bonus - section_penalty
 
-    best_cluster, _, _, _ = max(clusters, key=_cluster_score)
+        best_cluster, _, _, _ = max(clusters, key=_cluster_score)
 
     # Apply safety margin around the isolated primary plot cluster (tighter 2% when bounded by
     # an explicit inner sheet frame with big blank outer page margins, 8% for standard full sheets)
@@ -679,6 +734,8 @@ def _render_dxf_cropped_high_dpi(
     output_path: Path,
     crop: PlotCropBox,
     target_width_px: int = TARGET_PLOT_WIDTH_PX,
+    *,
+    render_hatches: bool = False,
 ) -> tuple[Path, int, int]:
     """Render cropped 1:1 WCS DXF geometry at `2400px` wide with dark charcoal strokes (>= 2px)."""
     try:
@@ -780,6 +837,41 @@ def _render_dxf_cropped_high_dpi(
                 for i in range(steps + 1)
             ]
             draw.line(pts, fill=CAD_CHARCOAL_RGB, width=stroke_w)
+        elif kind == "HATCH" and render_hatches:
+            # Render structural HATCH boundary outlines (lines + arcs) so Revit/CAD hatch-driven
+            # excavation plans display crisp zone perimeters on `plot_base.png`.
+            try:
+                for path in entity.paths:
+                    h_pts: list[tuple[float, float]] = []
+                    if hasattr(path, "vertices"):
+                        h_pts = [(float(v[0]), float(v[1])) for v in path.vertices]
+                    elif hasattr(path, "edges"):
+                        for ed in path.edges:
+                            if hasattr(ed, "start") and hasattr(ed, "end"):
+                                if not h_pts:
+                                    h_pts.append((float(ed.start[0]), float(ed.start[1])))
+                                h_pts.append((float(ed.end[0]), float(ed.end[1])))
+                            elif hasattr(ed, "center") and hasattr(ed, "radius"):
+                                hcx, hcy, hr = (
+                                    float(ed.center[0]),
+                                    float(ed.center[1]),
+                                    float(ed.radius),
+                                )
+                                ha0 = math.radians(float(ed.start_angle))
+                                ha1 = math.radians(float(ed.end_angle))
+                                if not getattr(ed, "ccw", True):
+                                    ha0, ha1 = ha1, ha0
+                                if ha1 <= ha0:
+                                    ha1 += 2 * math.pi
+                                for step_i in range(0, 17):
+                                    ang = ha0 + (ha1 - ha0) * step_i / 16.0
+                                    h_pts.append((hcx + hr * math.cos(ang), hcy + hr * math.sin(ang)))
+                    if len(h_pts) >= 3:
+                        if h_pts[0] != h_pts[-1]:
+                            h_pts.append(h_pts[0])
+                        draw.line([_to_px(x, y) for x, y in h_pts], fill=CAD_CHARCOAL_RGB, width=stroke_w)
+            except Exception:  # noqa: BLE001
+                continue
 
     canvas.save(output_path, format="PNG")
     return output_path, width, height
@@ -790,6 +882,8 @@ def render_cropped_high_dpi_plot_base(
     estimation_id: str,
     crop_box: PlotCropBox,
     target_width_px: int = TARGET_PLOT_WIDTH_PX,
+    *,
+    legend_swatch_mode: bool = False,
 ) -> tuple[Path, int, int]:
     """Render `plot_base.png` at `2400px` wide framed precisely to `crop_box` (non-destructive)."""
     est_dir = get_estimation_dir(estimation_id, create=True)
@@ -830,9 +924,30 @@ def render_cropped_high_dpi_plot_base(
                     return output_path, target_width_px, exact_h
                 return output_path, cur_w, cur_h
 
+    if ext in {".png", ".jpg", ".jpeg"}:
+        with Image.open(source_path) as raw_img:
+            rgb_img = raw_img.convert("RGB")
+            img_w, img_h = rgb_img.size
+            x0 = max(0, min(img_w - 1, int(round(crop_box.x_min * img_w))))
+            y0 = max(0, min(img_h - 1, int(round(crop_box.y_min * img_h))))
+            x1 = max(x0 + 1, min(img_w, int(round(crop_box.x_max * img_w))))
+            y1 = max(y0 + 1, min(img_h, int(round(crop_box.y_max * img_h))))
+            cropped = rgb_img.crop((x0, y0, x1, y1))
+            cw, ch = cropped.size
+            if cw > 0 and cw != target_width_px:
+                scaled_h = max(1, int(round(ch * (target_width_px / cw))))
+                if scaled_h > 4800:
+                    scaled_w = max(1, int(round(cw * (4800.0 / ch))))
+                    cropped = cropped.resize((scaled_w, 4800), Image.Resampling.LANCZOS)
+                else:
+                    cropped = cropped.resize((target_width_px, scaled_h), Image.Resampling.LANCZOS)
+            cropped.save(output_path, format="PNG")
+            return output_path, cropped.width, cropped.height
+
     return _render_dxf_cropped_high_dpi(
         dxf_path=source_path,
         output_path=output_path,
         crop=crop_box,
         target_width_px=target_width_px,
+        render_hatches=legend_swatch_mode,
     )

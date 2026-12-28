@@ -8,7 +8,7 @@ interface ExtractionStepperProps {
 }
 
 const STEPS = [
-  'Validating & Storing PDF/DXF Files',
+  'Validating & Storing Drawing / Image Files',
   'Parsing Soil Investigation Report & GWT Datum',
   'Running 3-Condition Drawing Extraction Router',
   'Detecting Zone Polygons & Sorting Levels (01..N)',

@@ -22,14 +22,16 @@ import {
   Upload,
 } from 'lucide-react'
 import { extractApiErrorMessage, resolveApiAssetUrl } from '../../shared/apiClient'
-import type {
-  DocumentListResponse,
-  DrawingExtractionMode,
-  EstimationWorkspace,
-  ExtractionCondition,
-  PlotCropBox,
-  SiteParametersConfig,
-  UploadedDocument,
+import {
+  getCondition1SubModeMeta,
+  type Condition1SubMode,
+  type DocumentListResponse,
+  type DrawingExtractionMode,
+  type EstimationWorkspace,
+  type ExtractionCondition,
+  type PlotCropBox,
+  type SiteParametersConfig,
+  type UploadedDocument,
 } from '../../shared/types/estimation'
 import { deleteDocument, runExtraction, uploadDocuments } from './api'
 import { ExtractionStepper, type ExtractionPhaseIndex } from './components/ExtractionStepper'
@@ -61,6 +63,10 @@ const CONDITION_LABELS: Record<ExtractionCondition, string> = {
   CONDITION_2_PILE_CAP: 'Condition 2 · Pile Layout (COL − Cap − PCC)',
   CONDITION_3_FOUNDATION_BOF: 'Condition 3 · Foundation Layout (BOF − PCC)',
 }
+
+const DRAWING_UPLOAD_ACCEPT =
+  '.pdf,.dxf,.dwg,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg'
+const DRAWING_ALLOWED_EXTENSIONS = ['.pdf', '.dxf', '.dwg', '.png', '.jpg', '.jpeg']
 
 function formatShortHash(sha256: string): string {
   if (!sha256) {
@@ -140,6 +146,11 @@ export function UploadWorkspace({
     )
   }
 
+  const isCondition1 = siteParameters.extraction_condition === 'CONDITION_1_DIRECT'
+  const activeCondition1SubModeMeta = getCondition1SubModeMeta(siteParameters.condition1_sub_mode)
+  const activeCondition1SubMode: Condition1SubMode = activeCondition1SubModeMeta.value
+  const isLegendSwatchSubMode =
+    isCondition1 && activeCondition1SubMode === 'CONDITION_1_2_LEGEND_SWATCH'
   const activeExtractionMode: DrawingExtractionMode =
     CONDITION_TO_MODE[siteParameters.extraction_condition]
   const uploadedDrawings = documents.structural_drawings
@@ -204,7 +215,7 @@ export function UploadWorkspace({
   async function handleAnalyzeAndExtract() {
     if (!canAnalyze) {
       setErrorMessage(
-        'Please attach a Plot, Shoring, Pile, or Foundation Drawing (PDF / DXF / DWG).',
+        'Please attach a Plot, Shoring, Pile, or Foundation Drawing (PDF / DXF / DWG / PNG / JPG).',
       )
       return
     }
@@ -221,7 +232,11 @@ export function UploadWorkspace({
       setProgressStep(2)
       await new Promise((resolve) => window.setTimeout(resolve, 180))
       setProgressStep(3)
-      const workspace = await runExtraction(estimationId, activeExtractionMode)
+      const workspace = await runExtraction(
+        estimationId,
+        activeExtractionMode,
+        isCondition1 ? activeCondition1SubMode : undefined,
+      )
       setProgressStep(4)
       await new Promise((resolve) => window.setTimeout(resolve, 180))
       onExtractionComplete(workspace)
@@ -331,6 +346,11 @@ export function UploadWorkspace({
             <p className="mt-0.5 text-[11px] font-semibold text-slate-900">
               {CONDITION_LABELS[siteParameters.extraction_condition]}
             </p>
+            {isCondition1 && (
+              <p className="mt-0.5 font-mono text-[10px] text-slate-600">
+                Sub-mode: {activeCondition1SubModeMeta.label}
+              </p>
+            )}
             {siteParameters.extraction_condition === 'CONDITION_2_PILE_CAP' && (
               <p className="mt-0.5 font-mono text-[10px] text-slate-600">
                 Cap: {siteParameters.default_pile_cap_depth_m ?? 'Schedule'}m · PCC:{' '}
@@ -411,7 +431,7 @@ export function UploadWorkspace({
             </span>
             <h3 className="text-sm font-semibold text-slate-900">
               Upload Plot Plan, Shoring Layout, Pile Layout, or Foundation Schedule (PDF / DXF /
-              DWG)
+              DWG / PNG / JPG)
             </h3>
           </div>
           {uploadedDrawings.length > 0 && (
@@ -423,10 +443,18 @@ export function UploadWorkspace({
         </div>
         <FileDropzone
           id="structural-drawings-dropzone"
-          title="Drop Plot Plan, Shoring, Pile, or Foundation Drawing files here (PDF / DXF / DWG)"
-          subtitle="Native AutoCAD .DWG files preserved byte-for-byte in immutable SHA-256 vault (zero geometry mutation)"
-          accept=".pdf,.dxf,.dwg,application/pdf"
-          allowedExtensions={['.pdf', '.dxf', '.dwg']}
+          title={
+            isLegendSwatchSubMode
+              ? 'Drop Plot Drawing or Image with Embedded Legend Table here (PDF / DXF / DWG / PNG / JPG)'
+              : 'Drop Plot Plan, Shoring, Pile, or Foundation Drawing files here (PDF / DXF / DWG / PNG / JPG)'
+          }
+          subtitle={
+            isLegendSwatchSubMode
+              ? 'Supports drawings & raster images with embedded color/hatch legend tables. Original uploads are SHA-256 locked untouched.'
+              : 'Native AutoCAD .DWG, PDF, DXF, and PNG/JPG files preserved byte-for-byte in immutable SHA-256 vault (zero geometry mutation)'
+          }
+          accept={DRAWING_UPLOAD_ACCEPT}
+          allowedExtensions={DRAWING_ALLOWED_EXTENSIONS}
           multiple={true}
           stagedFiles={stagedDrawings}
           onFilesSelected={(files) => {
@@ -450,7 +478,7 @@ export function UploadWorkspace({
             ? `${stagedDrawings.length} drawing(s) queued — upload to preview/crop or run extraction immediately.`
             : hasUploadedDrawings
               ? 'Stored plot drawings are SHA-256 verified. Preview crop or click Analyze & Extract Levels.'
-              : 'Attach your Plot / Structural Drawing (PDF / DXF / DWG) to extract excavation levels.'}
+              : 'Attach your Plot / Structural Drawing (PDF / DXF / DWG / PNG / JPG) to extract excavation levels.'}
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
           {hasStagedFiles && (
@@ -502,7 +530,10 @@ export function UploadWorkspace({
 
             <ul className="mt-3 space-y-3">
               {uploadedDrawings.map((doc) => {
-                const isCad = doc.file_format === 'DWG' || doc.file_format === 'DXF'
+                const upperFormat = doc.file_format.toUpperCase()
+                const isCad = upperFormat === 'DWG' || upperFormat === 'DXF'
+                const isRasterImage =
+                  upperFormat === 'PNG' || upperFormat === 'JPG' || upperFormat === 'JPEG'
                 const formatBadge = doc.dwg_version
                   ? `${doc.file_format} (${doc.dwg_version})`
                   : doc.file_format
@@ -517,6 +548,8 @@ export function UploadWorkspace({
                         <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#0f2952]/10 text-[#0f2952]">
                           {isCad ? (
                             <FileCode2 className="h-4 w-4" />
+                          ) : isRasterImage ? (
+                            <ImageIcon className="h-4 w-4" />
                           ) : (
                             <FileText className="h-4 w-4" />
                           )}
@@ -647,8 +680,8 @@ export function UploadWorkspace({
               </button>
             ) : (
               <p className="mt-4 rounded-lg border border-dashed border-slate-200 py-10 text-center text-xs text-slate-400">
-                Upload a Plot or Structural Drawing (PDF / DXF / DWG) to generate the verified base
-                preview.
+                Upload a Plot or Structural Drawing (PDF / DXF / DWG / PNG / JPG) to generate the
+                verified base preview.
               </p>
             )}
           </div>

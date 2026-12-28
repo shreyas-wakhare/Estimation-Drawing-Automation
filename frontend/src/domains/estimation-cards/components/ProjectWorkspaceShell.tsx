@@ -16,11 +16,12 @@ import {
   Upload,
 } from 'lucide-react'
 import { extractApiErrorMessage, resolveApiAssetUrl } from '../../../shared/apiClient'
-import type {
-  DocumentListResponse,
-  EstimationCard,
-  EstimationStage,
-  EstimationWorkspace,
+import {
+  getCondition1SubModeMeta,
+  type DocumentListResponse,
+  type EstimationCard,
+  type EstimationStage,
+  type EstimationWorkspace,
 } from '../../../shared/types/estimation'
 import { UploadWorkspace } from '../../document-upload/UploadWorkspace'
 import { fetchWorkspace } from '../../engineer-review/api'
@@ -474,6 +475,19 @@ export function ProjectWorkspaceShell({
                           <p className="mt-1 font-mono text-xs font-bold text-[#0f2952]">
                             {workspace.detected_mode}
                           </p>
+                          {workspace.site_parameters?.extraction_condition ===
+                            'CONDITION_1_DIRECT' &&
+                            workspace.site_parameters.condition1_sub_mode &&
+                            workspace.site_parameters.condition1_sub_mode !==
+                              'CONDITION_1_1_DIRECT_LABELS' && (
+                              <p className="mt-0.5 text-[11px] font-medium text-slate-600">
+                                {
+                                  getCondition1SubModeMeta(
+                                    workspace.site_parameters.condition1_sub_mode,
+                                  ).label
+                                }
+                              </p>
+                            )}
                         </div>
                         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
                           <p className="text-[10px] font-bold uppercase text-slate-500">

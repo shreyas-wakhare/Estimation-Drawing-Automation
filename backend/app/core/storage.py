@@ -259,6 +259,16 @@ def validate_document_payload(
                 )
     elif ext == ".dwg":
         dwg_version_code, _ = detect_dwg_magic_version(content)
+    elif ext == ".png":
+        if not content.startswith(_PNG_MAGIC):
+            raise StorageValidationError(
+                f"File '{safe_name}' does not have a valid PNG signature."
+            )
+    elif ext in {".jpg", ".jpeg"}:
+        if not content.startswith(_JPEG_MAGIC):
+            raise StorageValidationError(
+                f"File '{safe_name}' does not have a valid JPEG signature."
+            )
 
     return safe_name, ext, dwg_version_code
 
@@ -307,6 +317,18 @@ def save_estimation_document(
         except Exception as exc:  # noqa: BLE001
             destination.unlink(missing_ok=True)
             raise StorageValidationError(f"Corrupted or unreadable PDF '{safe_name}': {exc}") from exc
+
+    elif ext in {".png", ".jpg", ".jpeg"}:
+        try:
+            with Image.open(destination) as raster_img:
+                raster_img.verify()
+            page_count = 1
+            is_vector_pdf = False
+        except Exception as exc:  # noqa: BLE001
+            destination.unlink(missing_ok=True)
+            raise StorageValidationError(
+                f"Corrupted or unreadable image '{safe_name}': {exc}"
+            ) from exc
 
     return destination, safe_name, sha256_hex, dwg_version_code, page_count, is_vector_pdf
 
