@@ -1,9 +1,11 @@
 import { apiClient } from '../../shared/apiClient'
 import type {
+  Condition1SubMode,
   CropPlotRequest,
   DocumentListResponse,
   DrawingExtractionMode,
   EstimationWorkspace,
+  ExtractionRequest,
   SiteParametersRequest,
 } from '../../shared/types/estimation'
 
@@ -79,10 +81,18 @@ export async function deleteDocument(
 export async function runExtraction(
   estimationId: string,
   extractionMode?: DrawingExtractionMode,
+  condition1SubMode?: Condition1SubMode,
 ): Promise<EstimationWorkspace> {
+  const payload: ExtractionRequest = {}
+  if (extractionMode) {
+    payload.extraction_mode = extractionMode
+  }
+  if (condition1SubMode) {
+    payload.condition1_sub_mode = condition1SubMode
+  }
   const { data } = await apiClient.post<EstimationWorkspace>(
     `/api/estimations/${estimationId}/extract`,
-    extractionMode ? { extraction_mode: extractionMode } : {},
+    payload,
     { timeout: 300_000 },
   )
   return data

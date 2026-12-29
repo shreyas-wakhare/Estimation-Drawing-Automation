@@ -20,7 +20,6 @@ import base64
 import io
 import json
 import math
-import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -32,6 +31,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from app.core.config import get_settings
 from app.domains.drawing_extraction.base import DrawingDocumentContent
 from app.domains.drawing_extraction.dwg_converter import (
     convert_dwg_to_working_dxf,
@@ -894,7 +894,7 @@ def _run_gemini_vision_on_tile(
     """Invoke Gemini Multimodal Vision API with strict JSON schema on a single tile."""
     tx0, ty0, tx1, ty1 = tile_bounds
     b64_img = base64.b64encode(tile_png_bytes).decode("ascii")
-    model = os.getenv("DWEX_VISION_MODEL", "gemini-2.5-flash")
+    model = get_settings().vision_model
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
     prompt = (
@@ -943,9 +943,10 @@ def _run_gemini_vision_on_tile(
     }
 
     try:
+        # Pass API key strictly via HTTP header (never URL query params) to avoid log/trace leakage.
         resp = httpx.post(
             endpoint,
-            params={"key": api_key},
+            headers={"x-goog-api-key": api_key},
             json=body,
             timeout=25.0,
         )
@@ -1083,7 +1084,7 @@ def extract_layer2_tile_vision_and_ocr(
 
     img_h, img_w = full_bgr.shape[:2]
     tiles = _build_overlapping_tiles(img_w, img_h, overlap_ratio=0.15)
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_key = get_settings().get_gemini_api_key()
 
     detections: list[HybridLevelDetection] = []
     for tile_name, tx0, ty0, tx1, ty1 in tiles:
@@ -1176,7 +1177,7 @@ def run_hybrid_level_extraction(
         not skip_tile_ocr
         and plot_image_path is not None
         and plot_image_path.exists()
-        and (bool(os.getenv("GEMINI_API_KEY", "").strip()) or len(layer1) == 0)
+        and (bool(get_settings().get_gemini_api_key()) or len(layer1) == 0)
     )
 
     layer2: list[HybridLevelDetection] = []

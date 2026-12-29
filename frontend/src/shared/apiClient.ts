@@ -1,7 +1,7 @@
 import axios from 'axios'
+import { API_BASE_URL } from './env'
 
-export const API_BASE_URL: string =
-  import.meta.env.VITE_API_BASE_URL?.trim() || 'http://127.0.0.1:8000'
+export { API_BASE_URL }
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,

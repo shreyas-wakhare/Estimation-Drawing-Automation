@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from app.core.config import DATABASE_URL, STORAGE_ROOT
+from app.core.config import STORAGE_ROOT, get_settings
 
 
 class Base(DeclarativeBase):
@@ -38,7 +38,7 @@ def _build_engine(database_url: str) -> Engine:
 
 
 STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
-engine: Engine = _build_engine(DATABASE_URL)
+engine: Engine = _build_engine(get_settings().get_database_url())
 SessionLocal = sessionmaker(
     bind=engine,
     autocommit=False,

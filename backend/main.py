@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.core.config import DEFAULT_CORS_ORIGINS
+from app.core.config import validate_runtime_settings
 from app.core.database import init_db
 from app.core.storage import get_or_create_default_dwex_stamp_path
 from app.domains.estimations.router import router as estimations_router
@@ -18,10 +18,14 @@ from app.domains.sheet_export.router import router as sheet_export_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Initialize SQLite/PostgreSQL schema and built-in DWEX stamp asset on startup."""
+    """Validate runtime settings and initialize DB schema and default DWEX stamp asset."""
+    validate_runtime_settings()
     init_db()
     get_or_create_default_dwex_stamp_path()
     yield
+
+
+settings = validate_runtime_settings()
 
 
 app = FastAPI(
@@ -36,7 +40,7 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=DEFAULT_CORS_ORIGINS,
+    allow_origins=settings.cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

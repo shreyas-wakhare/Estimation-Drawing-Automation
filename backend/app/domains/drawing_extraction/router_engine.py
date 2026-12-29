@@ -27,6 +27,9 @@ from app.domains.drawing_extraction.condition1_box_grouper import (
     Condition1BoxGroupingResult,
     run_condition1_box_first_pipeline,
 )
+from app.domains.drawing_extraction.condition1_legend_matcher import (
+    run_condition1_legend_swatch_pipeline,
+)
 from app.domains.drawing_extraction.datum_resolver import (
     apply_datum_offset,
     resolve_sheet_datum,
@@ -48,6 +51,7 @@ from app.domains.drawing_extraction.hybrid_level_extractor import (
 from app.domains.drawing_extraction.pile_level_parser import PileLayoutStrategy
 from app.domains.drawing_extraction.sheet_layout_isolator import map_point_to_crop_frame
 from app.schemas.canonical import (
+    Condition1SubMode,
     ConfidenceLevel,
     DatumStatus,
     DetectionSource,
@@ -520,14 +524,60 @@ class DrawingExtractionRouter:
         sheet_notes_text: str | None = None,
         site_parameters: SiteParametersConfig | None = None,
         skip_box_ocr: bool = False,
+        condition1_sub_mode: Condition1SubMode | None = None,
     ) -> tuple[Condition1BoxGroupingResult, DrawingDocumentContent, bool]:
-        """Run Condition 1 Box-First Polygon Detection -> Inside-Box Read -> Same-Number Grouping."""
+        """Dispatch Condition 1 across sub-modes (`1.1` Direct Labels, `1.2` Legend Swatch, `1.3` Reserved)."""
         content, used_dwg_fallback = load_drawing_documents(
             file_paths,
             primary_crop_box=primary_crop_box,
             sheet_notes_text=sheet_notes_text,
         )
         primary_path = file_paths[0] if file_paths else None
+        active_sub_mode = (
+            condition1_sub_mode
+            or (
+                site_parameters.condition1_sub_mode
+                if site_parameters is not None
+                else Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+            )
+        )
+
+        if active_sub_mode == Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH:
+            result = run_condition1_legend_swatch_pipeline(
+                primary_drawing_path=primary_path,
+                plot_image_path=plot_image_path,
+                content=content,
+                plot_width_px=plot_width_px,
+                plot_height_px=plot_height_px,
+                natural_water_level_dmd=natural_water_level_dmd,
+                crop_box=primary_crop_box,
+                sheet_notes_text=sheet_notes_text,
+                site_parameters=site_parameters,
+                skip_ocr=skip_box_ocr or used_dwg_fallback,
+            )
+            return result, content, used_dwg_fallback
+
+        if active_sub_mode == Condition1SubMode.CONDITION_1_3_RESERVED:
+            stub_result = Condition1BoxGroupingResult(
+                buckets=[],
+                levels=[],
+                zones=[],
+                pins=[],
+                callouts=[],
+                datum_status=DatumStatus.DMD_DIRECT,
+                datum_offset_m=Decimal("0.00"),
+                datum_rule_summary="Condition 1.3 sub-mode is reserved and not yet implemented.",
+                formula_summary="Condition 1.3 (Reserved): Sub-mode contract ready; recognition engine pending.",
+                warnings=[
+                    "Condition 1.3 sub-mode is reserved for a future release. "
+                    "Please select Condition 1.1 (Direct Labels) or Condition 1.2 (Embedded Legend Swatch)."
+                ],
+                total_interior_boxes_detected=0,
+                unnumbered_boxes_discarded=0,
+            )
+            return stub_result, content, used_dwg_fallback
+
+        # Default: Condition 1.1 (Direct Labels — baseline preserved untouched)
         result = run_condition1_box_first_pipeline(
             primary_drawing_path=primary_path,
             plot_image_path=plot_image_path,

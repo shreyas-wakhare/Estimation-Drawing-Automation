@@ -9,12 +9,15 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { extractApiErrorMessage } from '../../../shared/apiClient'
-import type {
-  EstimationWorkspace,
-  ExtractionCondition,
-  SiteDatumMode,
-  SiteParametersConfig,
-  SiteParametersRequest,
+import {
+  CONDITION1_SUB_MODE_OPTIONS,
+  DEFAULT_CONDITION1_SUB_MODE,
+  type Condition1SubMode,
+  type EstimationWorkspace,
+  type ExtractionCondition,
+  type SiteDatumMode,
+  type SiteParametersConfig,
+  type SiteParametersRequest,
 } from '../../../shared/types/estimation'
 import { parseFiniteNumber } from '../../engineer-review/components/LevelsReviewTable'
 import { saveSiteParameters } from '../api'
@@ -98,6 +101,9 @@ export function SiteParametersForm({
 
   const [condition, setCondition] = useState<ExtractionCondition>(
     initialParameters?.extraction_condition ?? 'CONDITION_1_DIRECT',
+  )
+  const [condition1SubMode, setCondition1SubMode] = useState<Condition1SubMode>(
+    initialParameters?.condition1_sub_mode ?? DEFAULT_CONDITION1_SUB_MODE,
   )
   const [pileCapDepthText, setPileCapDepthText] = useState<string>(
     initialParameters?.default_pile_cap_depth_m ?? '',
@@ -240,6 +246,8 @@ export function SiteParametersForm({
         plot_width_m: finalWidth,
         plot_area_sqm: finalArea,
         extraction_condition: condition,
+        condition1_sub_mode:
+          condition === 'CONDITION_1_DIRECT' ? condition1SubMode : DEFAULT_CONDITION1_SUB_MODE,
         default_pile_cap_depth_m: finalPileCapDepth,
         default_pcc_thickness_m: finalPcc,
       }
@@ -714,6 +722,73 @@ export function SiteParametersForm({
             )
           })}
         </div>
+
+        {/* Dynamic Sub-Mode Selector for Condition 1 (1.1 / 1.2 / 1.3) */}
+        {condition === 'CONDITION_1_DIRECT' && (
+          <fieldset
+            disabled={submitting}
+            className="mt-4 rounded-lg border border-sky-200 bg-sky-50/60 p-4"
+          >
+            <legend className="px-1 text-[11px] font-bold uppercase tracking-wider text-[#0f2952]">
+              Condition 1 Recognition Sub-Mode
+            </legend>
+            <p className="text-[11px] text-slate-600">
+              Choose how excavation levels are recognized on the plot drawing. Downstream
+              verification, color-mapped sheet rendering, and exports remain identical.
+            </p>
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+              {CONDITION1_SUB_MODE_OPTIONS.map((option) => {
+                const isSelected = condition1SubMode === option.value
+                return (
+                  <label
+                    key={option.value}
+                    className={`flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition ${
+                      isSelected
+                        ? 'border-[#0f2952] bg-white ring-1 ring-[#0f2952] shadow-2xs'
+                        : 'border-slate-200 bg-white/80 hover:border-slate-300'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="condition1_sub_mode"
+                      value={option.value}
+                      checked={isSelected}
+                      disabled={submitting}
+                      onChange={() => setCondition1SubMode(option.value)}
+                      className="mt-0.5 h-4 w-4 accent-[#0f2952]"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-slate-900">{option.label}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            option.isReserved
+                              ? 'bg-amber-100 text-amber-900'
+                              : option.code === '1.2'
+                                ? 'bg-teal-100 text-teal-800'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {option.badge}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                        {option.description}
+                      </p>
+                    </div>
+                  </label>
+                )
+              })}
+            </div>
+            {condition1SubMode === 'CONDITION_1_3_RESERVED' && (
+              <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                Sub-mode <strong>1.3</strong> is contract-ready on the backend as a reserved stub;
+                running extraction will return an advisory notice until the 1.3 pattern-clustering
+                engine is enabled.
+              </p>
+            )}
+          </fieldset>
+        )}
 
         {/* Dynamic Sub-Inputs for Condition 2 & Condition 3 */}
         {(condition === 'CONDITION_2_PILE_CAP' || condition === 'CONDITION_3_FOUNDATION_BOF') && (

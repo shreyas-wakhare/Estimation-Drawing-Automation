@@ -14,15 +14,17 @@ Provides two core CAD utilities for Trials 1 (`.dwg`) and 2 (`.dxf`):
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 from uuid import uuid4
 
 import ezdxf
+
+from app.core.config import get_settings
 
 DWG_CONVERTER_MISSING_WARNING = (
     "ODA File Converter / LibreDWG (dwg2dxf) was not detected on this Windows machine — "
@@ -43,10 +45,10 @@ class DwgConversionResult:
 
 
 def find_oda_file_converter() -> Path | None:
-    """Auto-detect ODA File Converter (`ODAFileConverter.exe`) via env var, PATH, or Windows install paths."""
-    env_path = os.getenv("ODA_FILE_CONVERTER_PATH", "").strip()
-    if env_path and Path(env_path).is_file():
-        return Path(env_path)
+    """Auto-detect ODA File Converter (`ODAFileConverter.exe`) via central config, PATH, or Windows install paths."""
+    settings = get_settings()
+    if settings.oda_file_converter_path and settings.oda_file_converter_path.is_file():
+        return settings.oda_file_converter_path
 
     which_path = shutil.which("ODAFileConverter.exe") or shutil.which("ODAFileConverter")
     if which_path:
@@ -57,9 +59,8 @@ def find_oda_file_converter() -> Path | None:
         Path("C:/Program Files (x86)/ODA"),
         Path("C:/ODA"),
     ]
-    local_app_data = os.getenv("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        search_roots.append(Path(local_app_data) / "ODA")
+    if settings.windows_local_appdata_dir is not None:
+        search_roots.append(settings.windows_local_appdata_dir / "ODA")
 
     for root in search_roots:
         if not root.exists():
@@ -75,9 +76,9 @@ def find_oda_file_converter() -> Path | None:
 
 def find_accoreconsole() -> Path | None:
     """Auto-detect AutoCAD Core Console (`accoreconsole.exe`) if installed."""
-    env_path = os.getenv("ACCORECONSOLE_PATH", "").strip()
-    if env_path and Path(env_path).is_file():
-        return Path(env_path)
+    settings = get_settings()
+    if settings.accoreconsole_path and settings.accoreconsole_path.is_file():
+        return settings.accoreconsole_path
 
     which_path = shutil.which("accoreconsole.exe") or shutil.which("accoreconsole")
     if which_path:
@@ -92,10 +93,10 @@ def find_accoreconsole() -> Path | None:
 
 
 def find_libredwg_converter() -> Path | None:
-    """Auto-detect LibreDWG `dwg2dxf` binary via env var or PATH."""
-    env_path = os.getenv("LIBREDWG_DWG2DXF_PATH", "").strip()
-    if env_path and Path(env_path).is_file():
-        return Path(env_path)
+    """Auto-detect LibreDWG `dwg2dxf` binary via central config or PATH."""
+    settings = get_settings()
+    if settings.libredwg_dwg2dxf_path and settings.libredwg_dwg2dxf_path.is_file():
+        return settings.libredwg_dwg2dxf_path
 
     which_path = shutil.which("dwg2dxf.exe") or shutil.which("dwg2dxf")
     if which_path:
@@ -239,13 +240,14 @@ def convert_dwg_to_working_dxf(
             warning_message=DWG_CONVERTER_MISSING_WARNING,
         )
 
-    # Isolate a fresh copy of the original .dwg so originals/ is never touched
-    job_dir = target_dir / f"conv_{uuid4().hex[:8]}"
+    # Isolate a fresh copy of the original .dwg in a clean system temp directory (free of spaces or
+    # parentheses that can trip AutoCAD Core Console scripts) so originals/ is never touched.
+    job_dir = Path(tempfile.mkdtemp(prefix="dwex_dwg_"))
     in_dir = job_dir / "in"
     out_dir = job_dir / "out"
     in_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    isolated_copy = in_dir / original_dwg_path.name
+    isolated_copy = in_dir / "source.dwg"
 
     try:
         shutil.copy2(original_dwg_path, isolated_copy)
@@ -254,7 +256,7 @@ def convert_dwg_to_working_dxf(
 
         # Priority 1: ODA File Converter (ACAD2018 ASCII DXF, 1:1 WCS)
         if oda_bin is not None:
-            converted_dxf = _run_oda_conversion(oda_bin, in_dir, out_dir, original_dwg_path.stem)
+            converted_dxf = _run_oda_conversion(oda_bin, in_dir, out_dir, isolated_copy.stem)
             if converted_dxf is not None:
                 engine_used = "ODA_LOSSLESS_DXF"
 
