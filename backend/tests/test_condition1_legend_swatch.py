@@ -8,8 +8,8 @@ Covers:
 3. End-to-end PDF upload -> Condition 1.2 horizontal bottom legend with monochrome & colored hatch/dot
    patterns + Stage 1A LOCAL_OFFSET exact Decimal datum conversion.
 4. Native DXF with HATCH patterns, 3-column legend (`Label | Swatch | Level`), and multi-level row.
-5. Sub-mode routing: Condition 1.1 baseline unchanged, Condition 1.3 reserved stub, unmatched region
-   warning, and missing-legend graceful handling (never silently falling back to 1.1).
+5. Sub-mode routing: Condition 1.1 baseline unchanged, legacy persisted sub-mode fallback to 1.1,
+   unmatched region warning, and missing-legend graceful handling (never silently falling back to 1.1).
 6. Real-world benchmark verification against `Docs/DEW-1-P698D-R1.pdf`.
 """
 
@@ -561,20 +561,23 @@ def test_condition1_2_dxf_hatches_three_column_legend_and_multi_level_row(
 
 
 # ---------------------------------------------------------------------------
-# 5. Sub-Mode Routing: 1.1 Preserved, 1.3 Stub Ready, Unmatched & Missing Legend
+# 5. Sub-Mode Routing: 1.1 Preserved, Legacy Fallback, Unmatched & Missing Legend
 # ---------------------------------------------------------------------------
 
 
-def test_condition1_submode_routing_preserves_1_1_and_handles_1_3_stub_and_unmatched(
+def test_condition1_submode_routing_preserves_1_1_and_handles_legacy_fallback_and_unmatched(
     isolated_client: TestClient,
     tmp_path: Path,
 ) -> None:
     """Verify clean sub-mode isolation:
     1. Condition 1.1 default still extracts direct labels identically.
-    2. Condition 1.3 reserved stub returns clean 200 OK advisory without running 1.1.
+    2. Legacy persisted DB rows with retired sub-mode strings coerce safely to 1.1, while
+       unsupported sub-modes in API requests fail validation with 422.
     3. Condition 1.2 on a drawing with an unmatched extra color leaves it unmatched with warning.
     4. Condition 1.2 on a drawing with NO legend returns 0 levels + advisory (never falls back to 1.1).
     """
+    from app.schemas.canonical import Condition1SubMode, SiteParametersConfig
+
     # Build a simple Condition 1.1 DXF (no legend, direct labels)
     doc = ezdxf.new("R2018")
     doc.header["$INSUNITS"] = 6
@@ -612,13 +615,20 @@ def test_condition1_submode_routing_preserves_1_1_and_handles_1_3_stub_and_unmat
     ]
     assert all(l["detection_source"] != DetectionSource.LEGEND_SWATCH.value for l in ws_11["levels"])
 
-    # 2. Condition 1.3 override returns clean stub advisory without running 1.1
-    ws_13 = isolated_client.post(
+    # 2. Legacy persisted JSON with retired sub-mode coerces safely to Condition 1.1;
+    #    new API requests reject unsupported sub-modes with 422.
+    legacy_cfg = SiteParametersConfig.model_validate_json(
+        '{"datum_mode":"DMD_DIRECT","datum_offset_m":"0.00","gwt_dmd":"1.00",'
+        '"extraction_condition":"CONDITION_1_DIRECT","condition1_sub_mode":"RETIRED_LEGACY_SUB_MODE"}'
+    )
+    assert legacy_cfg.condition1_sub_mode == Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+    assert legacy_cfg.gwt_dmd == Decimal("1.00")
+
+    bad_resp = isolated_client.post(
         f"/api/estimations/{est_id}/extract",
-        json={"condition1_sub_mode": "1.3"},
-    ).json()
-    assert ws_13["levels"] == []
-    assert any("Condition 1.3" in w for w in ws_13["warnings"])
+        json={"condition1_sub_mode": "RETIRED_LEGACY_SUB_MODE"},
+    )
+    assert bad_resp.status_code == 422
 
     # 3. Condition 1.2 on no-legend drawing returns 0 levels + warning (does NOT fall back to 1.1)
     ws_12_noleg = isolated_client.post(

@@ -64,17 +64,15 @@ export type ExtractionCondition =
 export type Condition1SubMode =
   | 'CONDITION_1_1_DIRECT_LABELS'
   | 'CONDITION_1_2_LEGEND_SWATCH'
-  | 'CONDITION_1_3_RESERVED'
 
 export const DEFAULT_CONDITION1_SUB_MODE: Condition1SubMode = 'CONDITION_1_1_DIRECT_LABELS'
 
 export interface Condition1SubModeMeta {
   value: Condition1SubMode
-  code: '1.1' | '1.2' | '1.3'
+  code: '1.1' | '1.2'
   label: string
   badge: string
   description: string
-  isReserved?: boolean
 }
 
 export const CONDITION1_SUB_MODE_OPTIONS: readonly Condition1SubModeMeta[] = [
@@ -94,30 +92,24 @@ export const CONDITION1_SUB_MODE_OPTIONS: readonly Condition1SubModeMeta[] = [
     description:
       'Reads embedded color/hatch swatches and excavation levels from the drawing legend table and maps matching plot zones.',
   },
-  {
-    value: 'CONDITION_1_3_RESERVED',
-    code: '1.3',
-    label: '1.3(Auto Pattern Detection + Manual Level Input)',
-    badge: 'Upcoming',
-    description:
-      'Reserved contract for automatic fill/pattern clustering with manual civil engineer level assignment.',
-    isReserved: true,
-  },
 ] as const
 
 export const CONDITION1_SUB_MODE_META: Record<Condition1SubMode, Condition1SubModeMeta> = {
   CONDITION_1_1_DIRECT_LABELS: CONDITION1_SUB_MODE_OPTIONS[0],
   CONDITION_1_2_LEGEND_SWATCH: CONDITION1_SUB_MODE_OPTIONS[1],
-  CONDITION_1_3_RESERVED: CONDITION1_SUB_MODE_OPTIONS[2],
+}
+
+export function normalizeCondition1SubMode(subMode?: string | null): Condition1SubMode {
+  if (subMode && subMode in CONDITION1_SUB_MODE_META) {
+    return subMode as Condition1SubMode
+  }
+  return DEFAULT_CONDITION1_SUB_MODE
 }
 
 export function getCondition1SubModeMeta(
-  subMode?: Condition1SubMode | null,
+  subMode?: Condition1SubMode | string | null,
 ): Condition1SubModeMeta {
-  if (subMode && subMode in CONDITION1_SUB_MODE_META) {
-    return CONDITION1_SUB_MODE_META[subMode]
-  }
-  return CONDITION1_SUB_MODE_META[DEFAULT_CONDITION1_SUB_MODE]
+  return CONDITION1_SUB_MODE_META[normalizeCondition1SubMode(subMode)]
 }
 
 export interface SiteParametersRequest {

@@ -129,12 +129,10 @@ class Condition1SubMode(str, Enum):
 
     - `CONDITION_1_1_DIRECT_LABELS` (`1.1`): Default baseline reading direct callouts on the plot.
     - `CONDITION_1_2_LEGEND_SWATCH` (`1.2`): Embedded legend table swatches matched to plot fills/patterns.
-    - `CONDITION_1_3_RESERVED` (`1.3`): Clean contract placeholder reserved for upcoming Condition 1.3.
     """
 
     CONDITION_1_1_DIRECT_LABELS = "CONDITION_1_1_DIRECT_LABELS"
     CONDITION_1_2_LEGEND_SWATCH = "CONDITION_1_2_LEGEND_SWATCH"
-    CONDITION_1_3_RESERVED = "CONDITION_1_3_RESERVED"
 
 
 _CONDITION1_SUBMODE_ALIASES: dict[str, Condition1SubMode] = {
@@ -146,20 +144,29 @@ _CONDITION1_SUBMODE_ALIASES: dict[str, Condition1SubMode] = {
     "condition_1_2": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
     "legend_swatch": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
     "condition_1_2_legend_swatch": Condition1SubMode.CONDITION_1_2_LEGEND_SWATCH,
-    "1.3": Condition1SubMode.CONDITION_1_3_RESERVED,
-    "condition_1_3": Condition1SubMode.CONDITION_1_3_RESERVED,
-    "condition_1_3_reserved": Condition1SubMode.CONDITION_1_3_RESERVED,
 }
 
 
-def _normalize_condition1_sub_mode(value: object) -> object:
-    """Allow concise sub-mode aliases ('1.1', '1.2', '1.3') alongside canonical enum names."""
+def _normalize_condition1_sub_mode(
+    value: object,
+    *,
+    fallback_unknown_to_default: bool = False,
+) -> object:
+    """Allow concise sub-mode aliases ('1.1', '1.2') alongside canonical enum names.
+
+    When `fallback_unknown_to_default=True` (used for persisted DB records), any retired or
+    unrecognized sub-mode value safely coerces to `CONDITION_1_1_DIRECT_LABELS`.
+    """
     if value is None or isinstance(value, Condition1SubMode):
         return value
     if isinstance(value, str):
         key = value.strip().lower().replace("-", "_").replace(" ", "_")
         if key in _CONDITION1_SUBMODE_ALIASES:
             return _CONDITION1_SUBMODE_ALIASES[key]
+        if fallback_unknown_to_default:
+            return Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+    elif fallback_unknown_to_default:
+        return Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
     return value
 
 
@@ -705,6 +712,15 @@ class SiteParametersConfig(SiteParametersRequest):
     """Persisted Stage 1A site engineering parameters stored on EstimationWorkspaceState."""
 
     configured_at: datetime | None = None
+
+    @field_validator("condition1_sub_mode", mode="before")
+    @classmethod
+    def _coerce_condition1_sub_mode(cls, value: object) -> object:
+        # Backward compatibility: legacy persisted DB rows with retired sub-mode values
+        # normalize safely to Condition 1.1 instead of failing workspace hydration.
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
+        return _normalize_condition1_sub_mode(value, fallback_unknown_to_default=True)
 
 
 class EstimationWorkspace(BaseModel):

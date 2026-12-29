@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   Compass,
   Droplets,
   Layers,
+  Repeat2,
   Ruler,
   SlidersHorizontal,
 } from 'lucide-react'
@@ -12,6 +14,7 @@ import { extractApiErrorMessage } from '../../../shared/apiClient'
 import {
   CONDITION1_SUB_MODE_OPTIONS,
   DEFAULT_CONDITION1_SUB_MODE,
+  getCondition1SubModeMeta,
   type Condition1SubMode,
   type EstimationWorkspace,
   type ExtractionCondition,
@@ -22,9 +25,29 @@ import {
 import { parseFiniteNumber } from '../../engineer-review/components/LevelsReviewTable'
 import { saveSiteParameters } from '../api'
 
+export interface SiteParametersDraft {
+  datumMode: SiteDatumMode
+  datumLabel: string
+  datumOffsetText: string
+  gwtText: string
+  eglText: string
+  areaMode: 'DIMENSIONS' | 'TOTAL_AREA'
+  lengthText: string
+  widthText: string
+  areaText: string
+  pileCapDepthText: string
+  pccThicknessText: string
+}
+
 interface SiteParametersFormProps {
   estimationId: string
   initialParameters: SiteParametersConfig | null
+  selectedCondition?: ExtractionCondition
+  selectedCondition1SubMode?: Condition1SubMode | null
+  draft?: SiteParametersDraft | null
+  onDraftChange?: (draft: SiteParametersDraft) => void
+  onChangeMode?: () => void
+  onBackToCarousel?: () => void
   onSaved: (workspace: EstimationWorkspace) => void
   onCancel?: () => void
 }
@@ -71,22 +94,34 @@ function formatBlurDecimal(raw: string): string {
 export function SiteParametersForm({
   estimationId,
   initialParameters,
+  selectedCondition,
+  selectedCondition1SubMode,
+  draft,
+  onDraftChange,
+  onChangeMode,
+  onBackToCarousel,
   onSaved,
   onCancel,
 }: SiteParametersFormProps) {
+  const isModeControlledByCarousel = selectedCondition !== undefined
+
   const [datumMode, setDatumMode] = useState<SiteDatumMode>(
-    initialParameters?.datum_mode ?? 'DMD_DIRECT',
+    draft?.datumMode ?? initialParameters?.datum_mode ?? 'DMD_DIRECT',
   )
   const [datumLabel, setDatumLabel] = useState<string>(
-    initialParameters?.datum_label ?? 'Gate Level',
+    draft?.datumLabel ?? initialParameters?.datum_label ?? 'Gate Level',
   )
   const [datumOffsetText, setDatumOffsetText] = useState<string>(
-    initialParameters?.datum_mode === 'LOCAL_OFFSET' ? initialParameters.datum_offset_m : '',
+    draft?.datumOffsetText ??
+      (initialParameters?.datum_mode === 'LOCAL_OFFSET' ? initialParameters.datum_offset_m : ''),
   )
-  const [gwtText, setGwtText] = useState<string>(initialParameters?.gwt_dmd ?? '')
-  const [eglText, setEglText] = useState<string>(initialParameters?.egl_dmd ?? '')
+  const [gwtText, setGwtText] = useState<string>(draft?.gwtText ?? initialParameters?.gwt_dmd ?? '')
+  const [eglText, setEglText] = useState<string>(draft?.eglText ?? initialParameters?.egl_dmd ?? '')
 
   const [areaMode, setAreaMode] = useState<AreaInputMode>(() => {
+    if (draft?.areaMode) {
+      return draft.areaMode
+    }
     if (
       initialParameters?.plot_area_sqm &&
       (!initialParameters.plot_length_m || !initialParameters.plot_width_m)
@@ -95,26 +130,76 @@ export function SiteParametersForm({
     }
     return 'DIMENSIONS'
   })
-  const [lengthText, setLengthText] = useState<string>(initialParameters?.plot_length_m ?? '')
-  const [widthText, setWidthText] = useState<string>(initialParameters?.plot_width_m ?? '')
-  const [areaText, setAreaText] = useState<string>(initialParameters?.plot_area_sqm ?? '')
-
-  const [condition, setCondition] = useState<ExtractionCondition>(
-    initialParameters?.extraction_condition ?? 'CONDITION_1_DIRECT',
+  const [lengthText, setLengthText] = useState<string>(
+    draft?.lengthText ?? initialParameters?.plot_length_m ?? '',
   )
-  const [condition1SubMode, setCondition1SubMode] = useState<Condition1SubMode>(
-    initialParameters?.condition1_sub_mode ?? DEFAULT_CONDITION1_SUB_MODE,
+  const [widthText, setWidthText] = useState<string>(
+    draft?.widthText ?? initialParameters?.plot_width_m ?? '',
+  )
+  const [areaText, setAreaText] = useState<string>(
+    draft?.areaText ?? initialParameters?.plot_area_sqm ?? '',
+  )
+
+  const [localCondition, setLocalCondition] = useState<ExtractionCondition>(
+    selectedCondition ?? initialParameters?.extraction_condition ?? 'CONDITION_1_DIRECT',
+  )
+  const [localCondition1SubMode, setLocalCondition1SubMode] = useState<Condition1SubMode>(
+    selectedCondition1SubMode ??
+      initialParameters?.condition1_sub_mode ??
+      DEFAULT_CONDITION1_SUB_MODE,
   )
   const [pileCapDepthText, setPileCapDepthText] = useState<string>(
-    initialParameters?.default_pile_cap_depth_m ?? '',
+    draft?.pileCapDepthText ?? initialParameters?.default_pile_cap_depth_m ?? '',
   )
   const [pccThicknessText, setPccThicknessText] = useState<string>(
-    initialParameters?.default_pcc_thickness_m ?? '0.10',
+    draft?.pccThicknessText ?? initialParameters?.default_pcc_thickness_m ?? '0.10',
   )
+
+  const condition: ExtractionCondition = selectedCondition ?? localCondition
+  const condition1SubMode: Condition1SubMode =
+    condition === 'CONDITION_1_DIRECT'
+      ? (selectedCondition1SubMode ?? localCondition1SubMode)
+      : DEFAULT_CONDITION1_SUB_MODE
 
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (!onDraftChange) {
+      return
+    }
+    onDraftChange({
+      datumMode,
+      datumLabel,
+      datumOffsetText,
+      gwtText,
+      eglText,
+      areaMode,
+      lengthText,
+      widthText,
+      areaText,
+      pileCapDepthText,
+      pccThicknessText,
+    })
+  }, [
+    onDraftChange,
+    datumMode,
+    datumLabel,
+    datumOffsetText,
+    gwtText,
+    eglText,
+    areaMode,
+    lengthText,
+    widthText,
+    areaText,
+    pileCapDepthText,
+    pccThicknessText,
+  ])
+
+  const activeConditionCard =
+    CONDITION_CARDS.find((card) => card.value === condition) ?? CONDITION_CARDS[0]
+  const activeCondition1Meta = getCondition1SubModeMeta(condition1SubMode)
 
   const computedAreaPreview = useMemo(() => {
     if (areaMode !== 'DIMENSIONS') {
@@ -297,6 +382,72 @@ export function SiteParametersForm({
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
           <p className="font-medium">{formError}</p>
         </div>
+      )}
+
+      {/* Compact Locked Extraction Mode Summary Header (when launched via Guided Carousel) */}
+      {isModeControlledByCarousel && (
+        <section
+          aria-label="Selected Extraction Mode Summary"
+          className="rounded-xl border border-sky-200 bg-sky-50/70 px-5 py-3.5 shadow-2xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#0f2952] text-sky-200">
+                <Layers className="h-4 w-4" />
+              </div>
+              <div>
+                <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#0f2952]">
+                  Selected Extraction Mode
+                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-900">
+                    {activeConditionCard.title}
+                  </span>
+                  {condition === 'CONDITION_1_DIRECT' ? (
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                        activeCondition1Meta.code === '1.2'
+                          ? 'bg-teal-100 text-teal-800 ring-1 ring-teal-200'
+                          : 'bg-white text-[#0f2952] ring-1 ring-slate-300'
+                      }`}
+                    >
+                      Sub-Mode: {activeCondition1Meta.label}
+                    </span>
+                  ) : (
+                    <span className="rounded bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700 ring-1 ring-slate-300">
+                      {activeConditionCard.badge}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {onBackToCarousel && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={onBackToCarousel}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  Back
+                </button>
+              )}
+              {onChangeMode && (
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={onChangeMode}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#0f2952]/30 bg-white px-3 py-1.5 text-xs font-semibold text-[#0f2952] transition hover:bg-[#0f2952]/[0.05] disabled:opacity-50"
+                >
+                  <Repeat2 className="h-3.5 w-3.5" />
+                  Change Mode
+                </button>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       {/* 1. Reference Datum & Offset */}
@@ -677,14 +828,21 @@ export function SiteParametersForm({
         )}
       </section>
 
-      {/* 4. Drawing Extraction Mode (3-Condition Choice) */}
+      {/* 4. Drawing Extraction Mode (full selector in standalone mode; Condition 2/3 depth inputs only when mode is locked via Carousel) */}
+      {(!isModeControlledByCarousel ||
+        condition === 'CONDITION_2_PILE_CAP' ||
+        condition === 'CONDITION_3_FOUNDATION_BOF') && (
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
         <div className="flex items-center gap-2">
           <Layers className="h-4 w-4 text-[#0f2952]" />
           <h3 className="text-sm font-semibold text-slate-900">
-            4. Drawing Extraction Mode (3-Condition Engine)
+            {isModeControlledByCarousel
+              ? '4. Condition Depth & Blinding Parameters'
+              : '4. Drawing Extraction Mode (3-Condition Engine)'}
           </h3>
         </div>
+
+        {!isModeControlledByCarousel && (
         <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
           {CONDITION_CARDS.map((card) => {
             const isSelected = condition === card.value
@@ -703,7 +861,7 @@ export function SiteParametersForm({
                   checked={isSelected}
                   disabled={submitting}
                   onChange={() => {
-                    setCondition(card.value)
+                    setLocalCondition(card.value)
                     clearError('pileCapDepth')
                     clearError('pccThickness')
                   }}
@@ -722,9 +880,10 @@ export function SiteParametersForm({
             )
           })}
         </div>
+        )}
 
-        {/* Dynamic Sub-Mode Selector for Condition 1 (1.1 / 1.2 / 1.3) */}
-        {condition === 'CONDITION_1_DIRECT' && (
+        {/* Dynamic Sub-Mode Selector for Condition 1 (standalone fallback only) */}
+        {!isModeControlledByCarousel && condition === 'CONDITION_1_DIRECT' && (
           <fieldset
             disabled={submitting}
             className="mt-4 rounded-lg border border-sky-200 bg-sky-50/60 p-4"
@@ -736,7 +895,7 @@ export function SiteParametersForm({
               Choose how excavation levels are recognized on the plot drawing. Downstream
               verification, color-mapped sheet rendering, and exports remain identical.
             </p>
-            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
               {CONDITION1_SUB_MODE_OPTIONS.map((option) => {
                 const isSelected = condition1SubMode === option.value
                 return (
@@ -754,7 +913,7 @@ export function SiteParametersForm({
                       value={option.value}
                       checked={isSelected}
                       disabled={submitting}
-                      onChange={() => setCondition1SubMode(option.value)}
+                      onChange={() => setLocalCondition1SubMode(option.value)}
                       className="mt-0.5 h-4 w-4 accent-[#0f2952]"
                     />
                     <div className="min-w-0 flex-1">
@@ -762,11 +921,9 @@ export function SiteParametersForm({
                         <span className="text-xs font-semibold text-slate-900">{option.label}</span>
                         <span
                           className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                            option.isReserved
-                              ? 'bg-amber-100 text-amber-900'
-                              : option.code === '1.2'
-                                ? 'bg-teal-100 text-teal-800'
-                                : 'bg-slate-100 text-slate-600'
+                            option.code === '1.2'
+                              ? 'bg-teal-100 text-teal-800'
+                              : 'bg-slate-100 text-slate-600'
                           }`}
                         >
                           {option.badge}
@@ -780,13 +937,6 @@ export function SiteParametersForm({
                 )
               })}
             </div>
-            {condition1SubMode === 'CONDITION_1_3_RESERVED' && (
-              <p className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-                Sub-mode <strong>1.3</strong> is contract-ready on the backend as a reserved stub;
-                running extraction will return an advisory notice until the 1.3 pattern-clustering
-                engine is enabled.
-              </p>
-            )}
           </fieldset>
         )}
 
@@ -865,13 +1015,27 @@ export function SiteParametersForm({
           </div>
         )}
       </section>
+      )}
 
       {/* Primary CTA Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-2xs">
-        <p className="text-xs text-slate-500">
-          Parameters are locked into this estimation and automatically applied during Plot Drawing
-          extraction.
-        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {onBackToCarousel && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={onBackToCarousel}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {condition === 'CONDITION_1_DIRECT' ? 'Back to Sub-Mode' : 'Back to Conditions'}
+            </button>
+          )}
+          <p className="text-xs text-slate-500">
+            Parameters are locked into this estimation and automatically applied during Plot Drawing
+            extraction.
+          </p>
+        </div>
         <button
           type="button"
           disabled={submitting}

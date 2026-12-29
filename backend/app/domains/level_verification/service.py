@@ -741,7 +741,7 @@ def run_extraction(
             state.plot_image_height_px = h_px
 
         # Condition 1 (CONDITION_1_DIRECT): Route cleanly across sub-modes
-        # (`1.1` Direct Labels baseline, `1.2` Embedded Legend Swatch Matcher, `1.3` Reserved).
+        # (`1.1` Direct Labels baseline, `1.2` Embedded Legend Swatch Matcher).
         use_condition1_box_first = (
             (
                 site_params is not None
@@ -764,10 +764,7 @@ def run_extraction(
                 site_parameters=site_params,
                 condition1_sub_mode=active_c1_sub_mode,
             )
-            is_non_baseline_submode = (
-                active_c1_sub_mode != Condition1SubMode.CONDITION_1_1_DIRECT_LABELS
-            )
-            if box_result.levels or is_non_baseline_submode:
+            if box_result.levels or is_c12_extract:
                 detected_mode = DrawingExtractionMode.DIRECT_EXCAVATION
                 formula_summary = box_result.formula_summary
                 warnings.extend(box_result.warnings)

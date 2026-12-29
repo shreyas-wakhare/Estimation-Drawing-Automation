@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
 import {
   ArrowLeft,
   Building2,
@@ -17,12 +17,24 @@ import {
 } from 'lucide-react'
 import { extractApiErrorMessage, resolveApiAssetUrl } from '../../../shared/apiClient'
 import {
+  DEFAULT_CONDITION1_SUB_MODE,
   getCondition1SubModeMeta,
+  normalizeCondition1SubMode,
+  type Condition1SubMode,
   type DocumentListResponse,
   type EstimationCard,
   type EstimationStage,
   type EstimationWorkspace,
+  type ExtractionCondition,
 } from '../../../shared/types/estimation'
+import {
+  ExtractionModeCarousel,
+  type OnboardingCarouselStep,
+} from '../../document-upload/components/ExtractionModeCarousel'
+import {
+  SiteParametersForm,
+  type SiteParametersDraft,
+} from '../../document-upload/components/SiteParametersForm'
 import { UploadWorkspace } from '../../document-upload/UploadWorkspace'
 import { fetchWorkspace } from '../../engineer-review/api'
 import { EngineerReviewPage } from '../../engineer-review/EngineerReviewPage'
@@ -107,6 +119,8 @@ function initialStepIndexForStage(stage: EstimationStage): number {
   }
 }
 
+type Stage1GateView = 'CAROUSEL_CONDITION' | 'CAROUSEL_BRANCH' | 'STAGE_1A_FORM' | 'STAGE_1B_UPLOAD'
+
 export function ProjectWorkspaceShell({
   estimation,
   onBack,
@@ -122,6 +136,16 @@ export function ProjectWorkspaceShell({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
+  // Guided Pre-Stage 1A Carousel & Site Parameters Gate state
+  const [stage1View, setStage1View] = useState<Stage1GateView>('CAROUSEL_CONDITION')
+  const [carouselDirection, setCarouselDirection] = useState<'forward' | 'backward'>('forward')
+  const [selectedCondition, setSelectedCondition] = useState<ExtractionCondition | null>(null)
+  const [selectedCondition1SubMode, setSelectedCondition1SubMode] =
+    useState<Condition1SubMode | null>(null)
+  const [siteParamsDraft, setSiteParamsDraft] = useState<SiteParametersDraft | null>(null)
+  const [stage1SavedBanner, setStage1SavedBanner] = useState<string | null>(null)
+  const hydratedEstimationIdRef = useRef<string | null>(null)
+
   const loadWorkspace = useCallback(async () => {
     setLoadingWorkspace(true)
     setErrorMessage(null)
@@ -129,6 +153,28 @@ export function ProjectWorkspaceShell({
       const data = await fetchWorkspace(estimation.id)
       setWorkspace(data)
       onEstimationUpdated(data.estimation)
+
+      // Hydrate Stage 1 onboarding gate once per estimation so refreshes do not disrupt user edits
+      if (hydratedEstimationIdRef.current !== data.estimation.id) {
+        hydratedEstimationIdRef.current = data.estimation.id
+        setSiteParamsDraft(null)
+        setStage1SavedBanner(null)
+        const savedParams = data.site_parameters
+        if (savedParams) {
+          setSelectedCondition(savedParams.extraction_condition)
+          setSelectedCondition1SubMode(
+            savedParams.extraction_condition === 'CONDITION_1_DIRECT'
+              ? normalizeCondition1SubMode(savedParams.condition1_sub_mode)
+              : null,
+          )
+          setStage1View('STAGE_1B_UPLOAD')
+        } else {
+          setSelectedCondition(null)
+          setSelectedCondition1SubMode(null)
+          setCarouselDirection('forward')
+          setStage1View('CAROUSEL_CONDITION')
+        }
+      }
     } catch (error) {
       setErrorMessage(extractApiErrorMessage(error, 'Unable to load estimation workspace.'))
     } finally {
@@ -139,6 +185,103 @@ export function ProjectWorkspaceShell({
   useEffect(() => {
     void loadWorkspace()
   }, [loadWorkspace])
+
+  const handleSelectCondition = useCallback(
+    (condition: ExtractionCondition, advance = true) => {
+      setSelectedCondition(condition)
+      if (condition === 'CONDITION_1_DIRECT') {
+        setSelectedCondition1SubMode((prev) => prev ?? DEFAULT_CONDITION1_SUB_MODE)
+      } else {
+        // Explicitly clear any stale Condition 1 sub-mode when switching to Condition 2 or 3
+        setSelectedCondition1SubMode(null)
+      }
+      if (advance) {
+        setCarouselDirection('forward')
+        setStage1View('CAROUSEL_BRANCH')
+      }
+    },
+    [],
+  )
+
+  const handleCarouselStepChange = useCallback(
+    (target: OnboardingCarouselStep, dir: 'forward' | 'backward') => {
+      setCarouselDirection(dir)
+      if (target === 'CONDITION') {
+        setStage1View('CAROUSEL_CONDITION')
+      } else if (target === 'BRANCH') {
+        setStage1View('CAROUSEL_BRANCH')
+      } else if (target === 'STAGE_1A') {
+        setStage1View('STAGE_1A_FORM')
+      }
+    },
+    [],
+  )
+
+  const handleOpenEditParameters = useCallback(() => {
+    const saved = workspace?.site_parameters ?? null
+    if (saved) {
+      setSelectedCondition(saved.extraction_condition)
+      setSelectedCondition1SubMode(
+        saved.extraction_condition === 'CONDITION_1_DIRECT'
+          ? normalizeCondition1SubMode(saved.condition1_sub_mode)
+          : null,
+      )
+    }
+    setSiteParamsDraft(null)
+    setCarouselDirection('backward')
+    setStage1View('STAGE_1A_FORM')
+  }, [workspace?.site_parameters])
+
+  const handleOpenChangeModeFromUpload = useCallback(() => {
+    const saved = workspace?.site_parameters ?? null
+    if (saved) {
+      setSelectedCondition(saved.extraction_condition)
+      setSelectedCondition1SubMode(
+        saved.extraction_condition === 'CONDITION_1_DIRECT'
+          ? normalizeCondition1SubMode(saved.condition1_sub_mode)
+          : null,
+      )
+    }
+    setCarouselDirection('backward')
+    setStage1View('CAROUSEL_CONDITION')
+  }, [workspace?.site_parameters])
+
+  const handleCancelModeChangeToUpload = useCallback(() => {
+    const saved = workspace?.site_parameters ?? null
+    if (!saved) {
+      return
+    }
+    setSelectedCondition(saved.extraction_condition)
+    setSelectedCondition1SubMode(
+      saved.extraction_condition === 'CONDITION_1_DIRECT'
+        ? normalizeCondition1SubMode(saved.condition1_sub_mode)
+        : null,
+    )
+    setSiteParamsDraft(null)
+    setStage1View('STAGE_1B_UPLOAD')
+  }, [workspace?.site_parameters])
+
+  const handleSiteParametersSaved = useCallback(
+    (updatedWorkspace: EstimationWorkspace) => {
+      setWorkspace(updatedWorkspace)
+      onEstimationUpdated(updatedWorkspace.estimation)
+      const saved = updatedWorkspace.site_parameters
+      if (saved) {
+        setSelectedCondition(saved.extraction_condition)
+        setSelectedCondition1SubMode(
+          saved.extraction_condition === 'CONDITION_1_DIRECT'
+            ? normalizeCondition1SubMode(saved.condition1_sub_mode)
+            : null,
+        )
+      }
+      setSiteParamsDraft(null)
+      setStage1SavedBanner(
+        '✓ Site engineering parameters saved. Upload your Plot / Structural Drawing below.',
+      )
+      setStage1View('STAGE_1B_UPLOAD')
+    },
+    [onEstimationUpdated],
+  )
 
   const activeEstimation = workspace?.estimation ?? estimation
   const currentRank = STAGE_RANK[activeEstimation.current_stage]
@@ -435,25 +578,71 @@ export function ProjectWorkspaceShell({
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
             {/* Primary Stage Content (full 12 cols on Stage 4/5 approved; 9 cols on Stages 1–3) */}
             <div className={isFullWidthStage ? 'lg:col-span-12' : 'lg:col-span-9'}>
-              {selectedStepIndex === 0 && (
-                <UploadWorkspace
-                  estimationId={activeEstimation.id}
-                  siteParameters={workspace?.site_parameters ?? null}
-                  documents={workspace?.documents ?? defaultEmptyDocs}
-                  plotCropBox={
-                    workspace?.plot_crop_box ?? { x_min: 0, y_min: 0, x_max: 1, y_max: 1 }
-                  }
-                  hasRightSideNotes={workspace?.has_right_side_notes ?? false}
-                  plotImageWidthPx={workspace?.plot_image_width_px ?? null}
-                  plotImageHeightPx={workspace?.plot_image_height_px ?? null}
-                  onDocumentsChanged={handleDocumentsChanged}
-                  onWorkspaceUpdated={(updated) => {
-                    setWorkspace(updated)
-                    onEstimationUpdated(updated.estimation)
-                  }}
-                  onExtractionComplete={handleExtractionComplete}
-                />
-              )}
+              {selectedStepIndex === 0 &&
+                (stage1View === 'STAGE_1B_UPLOAD' && workspace?.site_parameters ? (
+                  <UploadWorkspace
+                    estimationId={activeEstimation.id}
+                    siteParameters={workspace.site_parameters}
+                    documents={workspace.documents ?? defaultEmptyDocs}
+                    plotCropBox={
+                      workspace.plot_crop_box ?? { x_min: 0, y_min: 0, x_max: 1, y_max: 1 }
+                    }
+                    hasRightSideNotes={workspace.has_right_side_notes ?? false}
+                    plotImageWidthPx={workspace.plot_image_width_px ?? null}
+                    plotImageHeightPx={workspace.plot_image_height_px ?? null}
+                    externalSuccessBanner={stage1SavedBanner}
+                    onEditParameters={handleOpenEditParameters}
+                    onChangeMode={handleOpenChangeModeFromUpload}
+                    onDocumentsChanged={handleDocumentsChanged}
+                    onWorkspaceUpdated={(updated) => {
+                      setWorkspace(updated)
+                      onEstimationUpdated(updated.estimation)
+                    }}
+                    onExtractionComplete={handleExtractionComplete}
+                  />
+                ) : (
+                  <ExtractionModeCarousel
+                    activeStep={
+                      stage1View === 'CAROUSEL_BRANCH'
+                        ? 'BRANCH'
+                        : stage1View === 'STAGE_1A_FORM'
+                          ? 'STAGE_1A'
+                          : 'CONDITION'
+                    }
+                    direction={carouselDirection}
+                    selectedCondition={selectedCondition}
+                    selectedCondition1SubMode={selectedCondition1SubMode}
+                    hasSavedSiteParameters={Boolean(workspace?.site_parameters)}
+                    onSelectCondition={handleSelectCondition}
+                    onSelectCondition1SubMode={setSelectedCondition1SubMode}
+                    onStepChange={handleCarouselStepChange}
+                    onCancelToUpload={
+                      workspace?.site_parameters ? handleCancelModeChangeToUpload : undefined
+                    }
+                    stage1AContent={
+                      <SiteParametersForm
+                        estimationId={activeEstimation.id}
+                        initialParameters={workspace?.site_parameters ?? null}
+                        selectedCondition={
+                          selectedCondition ??
+                          workspace?.site_parameters?.extraction_condition ??
+                          'CONDITION_1_DIRECT'
+                        }
+                        selectedCondition1SubMode={selectedCondition1SubMode}
+                        draft={siteParamsDraft}
+                        onDraftChange={setSiteParamsDraft}
+                        onChangeMode={() => handleCarouselStepChange('CONDITION', 'backward')}
+                        onBackToCarousel={() =>
+                          handleCarouselStepChange(
+                            selectedCondition === 'CONDITION_1_DIRECT' ? 'BRANCH' : 'CONDITION',
+                            'backward',
+                          )
+                        }
+                        onSaved={handleSiteParametersSaved}
+                      />
+                    }
+                  />
+                ))}
 
               {selectedStepIndex === 1 && (
                 <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs">

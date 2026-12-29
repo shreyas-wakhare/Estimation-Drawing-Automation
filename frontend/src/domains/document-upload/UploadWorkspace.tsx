@@ -15,6 +15,7 @@ import {
   Layers,
   Loader2,
   Pencil,
+  Repeat2,
   Ruler,
   ShieldAlert,
   ShieldCheck,
@@ -47,6 +48,9 @@ interface UploadWorkspaceProps {
   hasRightSideNotes: boolean
   plotImageWidthPx: number | null
   plotImageHeightPx: number | null
+  externalSuccessBanner?: string | null
+  onEditParameters?: () => void
+  onChangeMode?: () => void
   onDocumentsChanged: (docs: DocumentListResponse) => void
   onWorkspaceUpdated: (workspace: EstimationWorkspace) => void
   onExtractionComplete: (workspace: EstimationWorkspace) => void
@@ -111,6 +115,9 @@ export function UploadWorkspace({
   hasRightSideNotes,
   plotImageWidthPx,
   plotImageHeightPx,
+  externalSuccessBanner = null,
+  onEditParameters,
+  onChangeMode,
   onDocumentsChanged,
   onWorkspaceUpdated,
   onExtractionComplete,
@@ -299,15 +306,34 @@ export function UploadWorkspace({
               Stage 1A Complete · Configured Site Parameters
             </span>
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setEditingParameters(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-slate-50 disabled:opacity-50"
-          >
-            <Pencil className="h-3.5 w-3.5" />
-            Edit Parameters
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onChangeMode && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onChangeMode}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0f2952]/30 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-sky-50 disabled:opacity-50"
+              >
+                <Repeat2 className="h-3.5 w-3.5" />
+                Change Mode
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                if (onEditParameters) {
+                  onEditParameters()
+                } else {
+                  setEditingParameters(true)
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-slate-50 disabled:opacity-50"
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              Edit Parameters
+            </button>
+          </div>
         </div>
         <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
@@ -386,14 +412,14 @@ export function UploadWorkspace({
       )}
 
       {/* Prominent Green Success Banner */}
-      {successBanner && (
+      {(successBanner || externalSuccessBanner) && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 bg-emerald-50 px-5 py-3.5 text-sm font-semibold text-emerald-900 shadow-2xs"
         >
           <div className="flex items-center gap-2.5">
             <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
-            <span>{successBanner}</span>
+            <span>{successBanner || externalSuccessBanner}</span>
           </div>
           {plotPreviewUrl && (
             <button

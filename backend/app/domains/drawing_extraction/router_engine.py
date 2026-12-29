@@ -526,7 +526,7 @@ class DrawingExtractionRouter:
         skip_box_ocr: bool = False,
         condition1_sub_mode: Condition1SubMode | None = None,
     ) -> tuple[Condition1BoxGroupingResult, DrawingDocumentContent, bool]:
-        """Dispatch Condition 1 across sub-modes (`1.1` Direct Labels, `1.2` Legend Swatch, `1.3` Reserved)."""
+        """Dispatch Condition 1 across sub-modes (`1.1` Direct Labels, `1.2` Legend Swatch)."""
         content, used_dwg_fallback = load_drawing_documents(
             file_paths,
             primary_crop_box=primary_crop_box,
@@ -556,26 +556,6 @@ class DrawingExtractionRouter:
                 skip_ocr=skip_box_ocr or used_dwg_fallback,
             )
             return result, content, used_dwg_fallback
-
-        if active_sub_mode == Condition1SubMode.CONDITION_1_3_RESERVED:
-            stub_result = Condition1BoxGroupingResult(
-                buckets=[],
-                levels=[],
-                zones=[],
-                pins=[],
-                callouts=[],
-                datum_status=DatumStatus.DMD_DIRECT,
-                datum_offset_m=Decimal("0.00"),
-                datum_rule_summary="Condition 1.3 sub-mode is reserved and not yet implemented.",
-                formula_summary="Condition 1.3 (Reserved): Sub-mode contract ready; recognition engine pending.",
-                warnings=[
-                    "Condition 1.3 sub-mode is reserved for a future release. "
-                    "Please select Condition 1.1 (Direct Labels) or Condition 1.2 (Embedded Legend Swatch)."
-                ],
-                total_interior_boxes_detected=0,
-                unnumbered_boxes_discarded=0,
-            )
-            return stub_result, content, used_dwg_fallback
 
         # Default: Condition 1.1 (Direct Labels — baseline preserved untouched)
         result = run_condition1_box_first_pipeline(
