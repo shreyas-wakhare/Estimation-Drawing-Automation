@@ -6,6 +6,9 @@
 export const DEFAULT_SUB_CONTRACTOR =
   'DWEX - Dewatering & Specialized Equipment Experts, PO BOX: 20634, DUBAI UAE' as const
 
+export const CONDITION_2_DEFAULT_PCC_M = '0.15' as const
+export const CONDITION_2_DEFAULT_ROADBASE_M = '0.00' as const
+
 export const LANDSCAPE_SHEET_GRID = {
   aspectRatio: 1.414,
   pageWidthMm: 420.0,
@@ -47,6 +50,9 @@ export type DetectionSource =
   | 'SHEET_NOTE'
   | 'ENGINEER_PIN'
   | 'LEGEND_SWATCH'
+  | 'PILE_CAP'
+
+export type PileVerificationStatus = 'PENDING' | 'VERIFIED' | 'EXCLUDED'
 
 export type DrawingExtractionMode =
   | 'AUTO_DETECT'
@@ -309,6 +315,85 @@ export interface UniqueLevel {
   confidence: ConfidenceLevel
   needs_review: boolean
   formula_audit: string | null
+  pile_tag?: string | null
+  top_level_m?: string | null
+  thickness_m?: string | null
+  pcc_thickness_m?: string | null
+  roadbase_thickness_m?: string | null
+  verification_status?: PileVerificationStatus | null
+  is_verified?: boolean
+  is_excluded?: boolean
+  computed_excavation_level_dmd?: string | null
+}
+
+export interface Condition2DefaultsConfig {
+  datum_mode: SiteDatumMode
+  datum_offset_m: string
+  datum_label: string | null
+  gwt_dmd: string | null
+  egl_dmd: string | null
+  default_pcc_thickness_m: string
+  default_roadbase_thickness_m: string
+  plot_length_m: string | null
+  plot_width_m: string | null
+  plot_area_sqm: string | null
+}
+
+export interface Condition2DefaultsUpdateRequest extends Condition2DefaultsConfig {
+  recalculate_verified: boolean
+}
+
+export interface PileCapItem {
+  pile_id: string
+  pile_tag: string
+  top_level_m: string | null
+  thickness_m: string | null
+  pcc_thickness_m: string
+  roadbase_thickness_m: string
+  datum_offset_m: string
+  explicit_dmd: boolean
+  computed_excavation_level_dmd: string | null
+  required_drawdown_m: string
+  verification_status: PileVerificationStatus
+  is_verified: boolean
+  is_excluded: boolean
+  color_hex: string
+  x_ratio: number | null
+  y_ratio: number | null
+  pin_ids: string[]
+  zone_ids: string[]
+  zones_count: number
+  net_area_sqm: string
+  detection_source: DetectionSource | string
+  confidence: ConfidenceLevel
+  formula_audit: string | null
+  raw_text: string | null
+}
+
+export interface CreatePileItemRequest {
+  pile_tag: string
+  top_level_m?: string | null
+  thickness_m?: string | null
+  pcc_thickness_m?: string | null
+  roadbase_thickness_m?: string | null
+  explicit_dmd?: boolean
+  color_hex?: string | null
+  x_ratio?: number | null
+  y_ratio?: number | null
+  zone_ids?: string[]
+  verification_status?: PileVerificationStatus
+}
+
+export interface UpdatePileItemRequest {
+  pile_tag?: string
+  top_level_m?: string | null
+  thickness_m?: string | null
+  pcc_thickness_m?: string | null
+  roadbase_thickness_m?: string | null
+  explicit_dmd?: boolean
+  color_hex?: string
+  zone_ids?: string[]
+  verification_status?: PileVerificationStatus
 }
 
 export interface ApproveLevelItem {
@@ -321,6 +406,16 @@ export interface ApproveLevelItem {
   y_ratio?: number | null
   detection_source?: string | null
   zone_ids: string[]
+  pile_id?: string | null
+  pile_tag?: string | null
+  top_level_m?: string | null
+  thickness_m?: string | null
+  pcc_thickness_m?: string | null
+  roadbase_thickness_m?: string | null
+  verification_status?: PileVerificationStatus | null
+  is_verified?: boolean
+  is_excluded?: boolean
+  computed_excavation_level_dmd?: string | null
 }
 
 export interface ApplyDatumOffsetRequest {
@@ -377,6 +472,8 @@ export interface EstimationWorkspace {
   levels: UniqueLevel[]
   pins: LevelPin[]
   zones: PlotZone[]
+  pile_items: PileCapItem[]
+  pile_defaults: Condition2DefaultsConfig | null
   warnings: string[]
   engineer_notes: string[]
   is_engineer_approved: boolean

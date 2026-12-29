@@ -22,7 +22,7 @@ import {
   type SiteParametersConfig,
   type SiteParametersRequest,
 } from '../../../shared/types/estimation'
-import { parseFiniteNumber } from '../../engineer-review/components/LevelsReviewTable'
+import { formatBlurDecimal, parseFiniteNumber } from '../../../shared/utils/decimal'
 import { saveSiteParameters } from '../api'
 
 export interface SiteParametersDraft {
@@ -81,15 +81,6 @@ const CONDITION_CARDS: ConditionCardSpec[] = [
     formula: 'Excavation Level = Bottom of Foundation (BOF) − PCC Thickness.',
   },
 ]
-
-function formatBlurDecimal(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) {
-    return ''
-  }
-  const parsed = parseFiniteNumber(trimmed)
-  return parsed !== null ? parsed.toFixed(2) : raw
-}
 
 export function SiteParametersForm({
   estimationId,

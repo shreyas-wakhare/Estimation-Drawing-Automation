@@ -60,11 +60,11 @@ const CONDITION_CARDS: readonly ConditionCardMeta[] = [
     value: 'CONDITION_2_PILE_CAP',
     code: 'Condition 2',
     title: 'Pile Cap / Pile Layout',
-    statusBadge: 'Flow Under Definition',
-    isPreviewOnly: true,
+    statusBadge: 'Active · Direct Upload',
+    isPreviewOnly: false,
     summary:
-      'Computes excavation formation levels from Cut-Off Levels (COL), Pile Cap Depth, and PCC blinding thickness.',
-    detailNote: 'UI Flow Preview · Final CAD workflow under definition',
+      'Skips Stage 1A — jumps straight to drawing upload, detects closed cap polygons & piles, then verifies Top Level, Thickness, PCC (0.15m default), and Roadbase in Stage 3.',
+    detailNote: 'Direct Upload → Polygon + Pile Extraction → Stage 3 Verification',
   },
   {
     value: 'CONDITION_3_FOUNDATION_BOF',
@@ -86,7 +86,7 @@ interface PlannedFlowStep {
 }
 
 const PREVIEW_FLOW_SPECS: Record<
-  'CONDITION_2_PILE_CAP' | 'CONDITION_3_FOUNDATION_BOF',
+  'CONDITION_3_FOUNDATION_BOF',
   {
     heading: string
     formula: string
@@ -94,42 +94,6 @@ const PREVIEW_FLOW_SPECS: Record<
     steps: readonly PlannedFlowStep[]
   }
 > = {
-  CONDITION_2_PILE_CAP: {
-    heading: 'Condition 2 · Pile Cap / Pile Layout',
-    formula: 'Excavation Level = Cut-Off Level (COL) − Pile Cap Depth − PCC Thickness',
-    subtitle:
-      'The dedicated pile-cap geometry clustering and piling schedule workflow is currently being finalized. Below is a read-only preview of the planned flow.',
-    steps: [
-      {
-        step: 1,
-        title: 'Site Datum, GWT & Pile Defaults',
-        description:
-          'Configure reference datum offset, Groundwater Table (GWT), default Pile Cap Depth, and PCC thickness.',
-        icon: Compass,
-      },
-      {
-        step: 2,
-        title: 'Pile Layout & Piling Schedule Ingestion',
-        description:
-          'Upload CAD/PDF pile layout plans alongside pile cap schedules (PC1, PC2, COL callouts) in the SHA-256 vault.',
-        icon: FileUp,
-      },
-      {
-        step: 3,
-        title: 'Automated COL − Cap − PCC Polygon Mapping',
-        description:
-          'Group pile cap footprints by calculated formation level using exact Decimal arithmetic and clean polygon bounds.',
-        icon: Layers,
-      },
-      {
-        step: 4,
-        title: 'Engineer Verification Gate → Sheet & BOQ',
-        description:
-          'Lock verified levels in Stage 3, inspect the 1.414:1 color-coded plot in Stage 4, and export A3 PDF + Excel BOQ.',
-        icon: FileSpreadsheet,
-      },
-    ],
-  },
   CONDITION_3_FOUNDATION_BOF: {
     heading: 'Condition 3 · Foundation Layout',
     formula: 'Excavation Level = Bottom of Foundation (BOF) − PCC Thickness',
@@ -191,11 +155,10 @@ export function ExtractionModeCarousel({
     direction === 'forward' ? 'dwex-slide-forward' : 'dwex-slide-backward'
 
   const isCondition1 = selectedCondition === 'CONDITION_1_DIRECT'
-  const isPreviewCondition =
-    selectedCondition === 'CONDITION_2_PILE_CAP' ||
-    selectedCondition === 'CONDITION_3_FOUNDATION_BOF'
+  const isCondition2 = selectedCondition === 'CONDITION_2_PILE_CAP'
+  const isPreviewCondition = selectedCondition === 'CONDITION_3_FOUNDATION_BOF'
 
-  const canReachStep2 = selectedCondition !== null
+  const canReachStep2 = selectedCondition !== null && !isCondition2
   const canReachStep3 =
     (isCondition1 && selectedCondition1SubMode !== null) || activeStep === 'STAGE_1A'
 
@@ -203,9 +166,11 @@ export function ExtractionModeCarousel({
     ? selectedCondition1SubMode
       ? `Sub-Mode ${getCondition1SubModeMeta(selectedCondition1SubMode).code}`
       : 'Condition 1 Sub-Mode'
-    : isPreviewCondition
-      ? 'UI Flow Preview'
-      : 'Sub-Mode / Flow'
+    : isCondition2
+      ? 'Skipped (Direct Upload)'
+      : isPreviewCondition
+        ? 'UI Flow Preview'
+        : 'Sub-Mode / Flow'
 
   const stepItems: Array<{
     key: OnboardingCarouselStep
@@ -404,10 +369,18 @@ export function ExtractionModeCarousel({
               <button
                 type="button"
                 disabled={!selectedCondition}
-                onClick={() => onStepChange('BRANCH', 'forward')}
+                onClick={() => {
+                  if (selectedCondition === 'CONDITION_2_PILE_CAP') {
+                    onSelectCondition('CONDITION_2_PILE_CAP', true)
+                  } else {
+                    onStepChange('BRANCH', 'forward')
+                  }
+                }}
                 className="inline-flex items-center gap-2 rounded-lg bg-[#0f2952] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#163a72] disabled:cursor-not-allowed disabled:opacity-45"
               >
-                Next: Sub-Mode / Flow
+                {selectedCondition === 'CONDITION_2_PILE_CAP'
+                  ? 'Continue to Drawing Upload'
+                  : 'Next: Sub-Mode / Flow'}
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>

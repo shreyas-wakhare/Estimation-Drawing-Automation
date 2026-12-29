@@ -93,6 +93,8 @@ class EstimationWorkspaceStateRecord(Base):
     levels_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     pins_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     zones_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    pile_items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    pile_defaults_json: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     warnings_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     engineer_notes_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     is_engineer_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

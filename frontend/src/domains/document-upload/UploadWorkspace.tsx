@@ -15,6 +15,7 @@ import {
   Layers,
   Loader2,
   Pencil,
+  RefreshCw,
   Repeat2,
   Ruler,
   ShieldAlert,
@@ -43,6 +44,7 @@ import { SiteParametersForm } from './components/SiteParametersForm'
 interface UploadWorkspaceProps {
   estimationId: string
   siteParameters: SiteParametersConfig | null
+  activeCondition?: ExtractionCondition
   documents: DocumentListResponse
   plotCropBox: PlotCropBox
   hasRightSideNotes: boolean
@@ -110,6 +112,7 @@ function formatUploadTimestamp(isoString: string): string {
 export function UploadWorkspace({
   estimationId,
   siteParameters,
+  activeCondition,
   documents,
   plotCropBox,
   hasRightSideNotes,
@@ -135,8 +138,12 @@ export function UploadWorkspace({
   const [isPreviewModalOpen, setIsPreviewModalOpen] = useState(false)
   const [copiedHashId, setCopiedHashId] = useState<string | null>(null)
 
-  // Stage 1A Gate: Require site parameters before proceeding to Stage 1B Plot Drawing upload
-  if (!siteParameters || editingParameters) {
+  const effectiveCondition: ExtractionCondition =
+    activeCondition ?? siteParameters?.extraction_condition ?? 'CONDITION_1_DIRECT'
+  const isCondition2DirectUpload = effectiveCondition === 'CONDITION_2_PILE_CAP'
+
+  // Stage 1A Gate: Required before Stage 1B for Condition 1/3; bypassed for Condition 2 direct upload
+  if ((!siteParameters && !isCondition2DirectUpload) || editingParameters) {
     return (
       <SiteParametersForm
         estimationId={estimationId}
@@ -153,13 +160,14 @@ export function UploadWorkspace({
     )
   }
 
-  const isCondition1 = siteParameters.extraction_condition === 'CONDITION_1_DIRECT'
-  const activeCondition1SubModeMeta = getCondition1SubModeMeta(siteParameters.condition1_sub_mode)
+  const isCondition1 = effectiveCondition === 'CONDITION_1_DIRECT'
+  const activeCondition1SubModeMeta = getCondition1SubModeMeta(
+    siteParameters?.condition1_sub_mode,
+  )
   const activeCondition1SubMode: Condition1SubMode = activeCondition1SubModeMeta.value
   const isLegendSwatchSubMode =
     isCondition1 && activeCondition1SubMode === 'CONDITION_1_2_LEGEND_SWATCH'
-  const activeExtractionMode: DrawingExtractionMode =
-    CONDITION_TO_MODE[siteParameters.extraction_condition]
+  const activeExtractionMode: DrawingExtractionMode = CONDITION_TO_MODE[effectiveCondition]
   const uploadedDrawings = documents.structural_drawings
   const hasStagedFiles = stagedDrawings.length > 0
   const hasUploadedDrawings = uploadedDrawings.length > 0
@@ -233,19 +241,17 @@ export function UploadWorkspace({
 
     try {
       if (hasStagedFiles) {
+        setProgressStep(1)
         await performStagedUpload()
       }
 
       setProgressStep(2)
-      await new Promise((resolve) => window.setTimeout(resolve, 180))
-      setProgressStep(3)
       const workspace = await runExtraction(
         estimationId,
         activeExtractionMode,
         isCondition1 ? activeCondition1SubMode : undefined,
       )
-      setProgressStep(4)
-      await new Promise((resolve) => window.setTimeout(resolve, 180))
+      setProgressStep(3)
       onExtractionComplete(workspace)
     } catch (error) {
       setErrorMessage(extractApiErrorMessage(error, 'Extraction pipeline failed.'))
@@ -283,114 +289,146 @@ export function UploadWorkspace({
     }
   }
 
-  const datumSummaryText =
-    siteParameters.datum_mode === 'LOCAL_OFFSET'
+  const datumSummaryText = siteParameters
+    ? siteParameters.datum_mode === 'LOCAL_OFFSET'
       ? `${siteParameters.datum_label || 'Local Gate / FFL'} ±0.00 = ${formatSignedMeter(siteParameters.datum_offset_m)}`
       : 'Already in DMD (±0.00 m)'
+    : 'Auto-detected / verified in Stage 3'
 
-  const areaSummaryText =
-    siteParameters.plot_length_m && siteParameters.plot_width_m
+  const areaSummaryText = siteParameters
+    ? siteParameters.plot_length_m && siteParameters.plot_width_m
       ? `${siteParameters.plot_length_m}m × ${siteParameters.plot_width_m}m (${siteParameters.plot_area_sqm ?? '—'} m²)`
       : siteParameters.plot_area_sqm
         ? `${siteParameters.plot_area_sqm} m²`
         : 'Auto-scaled from drawing'
+    : 'Optional · set in Stage 3'
 
   return (
-    <div className="space-y-5">
-      {/* Locked Stage 1A Site Engineering Parameters Summary Banner */}
-      <section className="rounded-xl border border-[#0f2952]/20 bg-white shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-[#0f2952]/[0.04] px-5 py-3">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-            <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#0f2952]">
-              Stage 1A Complete · Configured Site Parameters
-            </span>
+    <div className="space-y-5" aria-busy={busy || uploading}>
+      {/* Active Condition Banner (Stage 1A Summary OR Condition 2 Direct-Upload Header) */}
+      {siteParameters ? (
+        <section className="rounded-xl border border-[#0f2952]/20 bg-white shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-[#0f2952]/[0.04] px-5 py-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+              <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#0f2952]">
+                Stage 1A Complete · Configured Site Parameters
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {onChangeMode && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onChangeMode}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#0f2952]/30 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-sky-50 disabled:opacity-50"
+                >
+                  <Repeat2 className="h-3.5 w-3.5" />
+                  Change Mode
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (onEditParameters) {
+                    onEditParameters()
+                  } else {
+                    setEditingParameters(true)
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                Edit Parameters
+              </button>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+              <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <Compass className="h-3 w-3 text-[#0f2952]" />
+                Reference Datum
+              </p>
+              <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
+                {datumSummaryText}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+              <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <Droplets className="h-3 w-3 text-sky-600" />
+                GWT / EGL (DMD)
+              </p>
+              <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
+                GWT {formatSignedMeter(siteParameters.gwt_dmd)}
+                {siteParameters.egl_dmd ? ` · EGL ${formatSignedMeter(siteParameters.egl_dmd)}` : ''}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+              <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <Ruler className="h-3 w-3 text-[#0f2952]" />
+                Plot Calibration
+              </p>
+              <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
+                {areaSummaryText}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+              <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <Layers className="h-3 w-3 text-[#0f2952]" />
+                Extraction Mode
+              </p>
+              <p className="mt-0.5 text-[11px] font-semibold text-slate-900">
+                {CONDITION_LABELS[siteParameters.extraction_condition]}
+              </p>
+              {isCondition1 && (
+                <p className="mt-0.5 font-mono text-[10px] text-slate-600">
+                  Sub-mode: {activeCondition1SubModeMeta.label}
+                </p>
+              )}
+              {siteParameters.extraction_condition === 'CONDITION_2_PILE_CAP' && (
+                <p className="mt-0.5 font-mono text-[10px] text-slate-600">
+                  Cap: {siteParameters.default_pile_cap_depth_m ?? 'Schedule'}m · PCC:{' '}
+                  {siteParameters.default_pcc_thickness_m}m
+                </p>
+              )}
+              {siteParameters.extraction_condition === 'CONDITION_3_FOUNDATION_BOF' && (
+                <p className="mt-0.5 font-mono text-[10px] text-slate-600">
+                  PCC: {siteParameters.default_pcc_thickness_m}m
+                </p>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : (
+        <section className="rounded-xl border border-[#0f2952]/25 bg-white shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-[#0f2952] px-5 py-3.5 text-white">
+            <div className="flex items-center gap-2.5">
+              <Layers className="h-4 w-4 text-amber-300" />
+              <div>
+                <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                  Condition 2 · Pile Cap / Pile Layout (Direct Upload)
+                </p>
+                <p className="text-xs text-sky-100">
+                  Upload your Pile Cap / Pile Layout drawing directly — Datum, GWT, default PCC
+                  (0.15m / 150mm), Roadbase, and per-pile depths are verified in Stage 3.
+                </p>
+              </div>
+            </div>
             {onChangeMode && (
               <button
                 type="button"
                 disabled={busy}
                 onClick={onChangeMode}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#0f2952]/30 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-sky-50 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-white/20 disabled:opacity-50"
               >
                 <Repeat2 className="h-3.5 w-3.5" />
                 Change Mode
               </button>
             )}
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                if (onEditParameters) {
-                  onEditParameters()
-                } else {
-                  setEditingParameters(true)
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-[#0f2952] transition hover:bg-slate-50 disabled:opacity-50"
-            >
-              <Pencil className="h-3.5 w-3.5" />
-              Edit Parameters
-            </button>
           </div>
-        </div>
-        <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-            <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <Compass className="h-3 w-3 text-[#0f2952]" />
-              Reference Datum
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
-              {datumSummaryText}
-            </p>
-          </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-            <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <Droplets className="h-3 w-3 text-sky-600" />
-              GWT / EGL (DMD)
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
-              GWT {formatSignedMeter(siteParameters.gwt_dmd)}
-              {siteParameters.egl_dmd ? ` · EGL ${formatSignedMeter(siteParameters.egl_dmd)}` : ''}
-            </p>
-          </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-            <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <Ruler className="h-3 w-3 text-[#0f2952]" />
-              Plot Calibration
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] font-semibold text-slate-900">
-              {areaSummaryText}
-            </p>
-          </div>
-          <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-            <p className="flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-              <Layers className="h-3 w-3 text-[#0f2952]" />
-              Extraction Mode
-            </p>
-            <p className="mt-0.5 text-[11px] font-semibold text-slate-900">
-              {CONDITION_LABELS[siteParameters.extraction_condition]}
-            </p>
-            {isCondition1 && (
-              <p className="mt-0.5 font-mono text-[10px] text-slate-600">
-                Sub-mode: {activeCondition1SubModeMeta.label}
-              </p>
-            )}
-            {siteParameters.extraction_condition === 'CONDITION_2_PILE_CAP' && (
-              <p className="mt-0.5 font-mono text-[10px] text-slate-600">
-                Cap: {siteParameters.default_pile_cap_depth_m ?? 'Schedule'}m · PCC:{' '}
-                {siteParameters.default_pcc_thickness_m}m
-              </p>
-            )}
-            {siteParameters.extraction_condition === 'CONDITION_3_FOUNDATION_BOF' && (
-              <p className="mt-0.5 font-mono text-[10px] text-slate-600">
-                PCC: {siteParameters.default_pcc_thickness_m}m
-              </p>
-            )}
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Real-Time Upload Progress Indicator */}
       {uploading && (
@@ -434,17 +472,29 @@ export function UploadWorkspace({
         </div>
       )}
 
-      {/* Actionable Red Error Alert */}
+      {/* Actionable Red Error Alert with Retry */}
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start gap-3 rounded-xl border border-red-300 bg-red-50 px-5 py-3.5 text-sm text-red-800 shadow-2xs"
+          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-300 bg-red-50 px-5 py-3.5 text-sm text-red-800 shadow-2xs"
         >
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
-          <div>
-            <p className="font-semibold">Upload / Extraction Alert</p>
-            <p className="mt-0.5 text-xs text-red-700">{errorMessage}</p>
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+            <div>
+              <p className="font-semibold">Upload / Extraction Alert</p>
+              <p className="mt-0.5 text-xs text-red-700">{errorMessage}</p>
+            </div>
           </div>
+          {canAnalyze && !busy && (
+            <button
+              type="button"
+              onClick={() => void handleAnalyzeAndExtract()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 transition hover:bg-red-100/60"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry Extraction
+            </button>
+          )}
         </div>
       )}
 
@@ -495,7 +545,11 @@ export function UploadWorkspace({
       </div>
 
       {/* Live Extraction Progress Stepper */}
-      <ExtractionStepper activeStep={progressStep} isRunning={busy && !uploading} />
+      <ExtractionStepper
+        activeStep={progressStep}
+        isRunning={busy && !uploading}
+        condition={effectiveCondition}
+      />
 
       {/* Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-2xs">

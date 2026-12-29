@@ -160,6 +160,10 @@ export function ProjectWorkspaceShell({
         setSiteParamsDraft(null)
         setStage1SavedBanner(null)
         const savedParams = data.site_parameters
+        const isExistingCondition2 =
+          data.detected_mode === 'PILE_LAYOUT' ||
+          data.estimation.drawing_mode === 'PILE_LAYOUT' ||
+          data.pile_items.length > 0
         if (savedParams) {
           setSelectedCondition(savedParams.extraction_condition)
           setSelectedCondition1SubMode(
@@ -167,6 +171,10 @@ export function ProjectWorkspaceShell({
               ? normalizeCondition1SubMode(savedParams.condition1_sub_mode)
               : null,
           )
+          setStage1View('STAGE_1B_UPLOAD')
+        } else if (isExistingCondition2) {
+          setSelectedCondition('CONDITION_2_PILE_CAP')
+          setSelectedCondition1SubMode(null)
           setStage1View('STAGE_1B_UPLOAD')
         } else {
           setSelectedCondition(null)
@@ -191,13 +199,24 @@ export function ProjectWorkspaceShell({
       setSelectedCondition(condition)
       if (condition === 'CONDITION_1_DIRECT') {
         setSelectedCondition1SubMode((prev) => prev ?? DEFAULT_CONDITION1_SUB_MODE)
-      } else {
-        // Explicitly clear any stale Condition 1 sub-mode when switching to Condition 2 or 3
+        if (advance) {
+          setCarouselDirection('forward')
+          setStage1View('CAROUSEL_BRANCH')
+        }
+      } else if (condition === 'CONDITION_2_PILE_CAP') {
+        // Condition 2 bypasses sub-mode selection & Stage 1A -> straight to Stage 1B Drawing Upload
         setSelectedCondition1SubMode(null)
-      }
-      if (advance) {
-        setCarouselDirection('forward')
-        setStage1View('CAROUSEL_BRANCH')
+        if (advance) {
+          setCarouselDirection('forward')
+          setStage1View('STAGE_1B_UPLOAD')
+        }
+      } else {
+        // Condition 3 remains UI Preview Only (clear any stale Condition 1 sub-mode)
+        setSelectedCondition1SubMode(null)
+        if (advance) {
+          setCarouselDirection('forward')
+          setStage1View('CAROUSEL_BRANCH')
+        }
       }
     },
     [],
@@ -248,18 +267,29 @@ export function ProjectWorkspaceShell({
 
   const handleCancelModeChangeToUpload = useCallback(() => {
     const saved = workspace?.site_parameters ?? null
-    if (!saved) {
+    if (saved) {
+      setSelectedCondition(saved.extraction_condition)
+      setSelectedCondition1SubMode(
+        saved.extraction_condition === 'CONDITION_1_DIRECT'
+          ? normalizeCondition1SubMode(saved.condition1_sub_mode)
+          : null,
+      )
+      setSiteParamsDraft(null)
+      setStage1View('STAGE_1B_UPLOAD')
       return
     }
-    setSelectedCondition(saved.extraction_condition)
-    setSelectedCondition1SubMode(
-      saved.extraction_condition === 'CONDITION_1_DIRECT'
-        ? normalizeCondition1SubMode(saved.condition1_sub_mode)
-        : null,
-    )
-    setSiteParamsDraft(null)
-    setStage1View('STAGE_1B_UPLOAD')
-  }, [workspace?.site_parameters])
+    if (
+      workspace &&
+      (workspace.detected_mode === 'PILE_LAYOUT' ||
+        workspace.estimation.drawing_mode === 'PILE_LAYOUT' ||
+        workspace.documents.structural_drawings.length > 0)
+    ) {
+      setSelectedCondition('CONDITION_2_PILE_CAP')
+      setSelectedCondition1SubMode(null)
+      setSiteParamsDraft(null)
+      setStage1View('STAGE_1B_UPLOAD')
+    }
+  }, [workspace])
 
   const handleSiteParametersSaved = useCallback(
     (updatedWorkspace: EstimationWorkspace) => {
@@ -308,9 +338,15 @@ export function ProjectWorkspaceShell({
   function handleExtractionComplete(updatedWorkspace: EstimationWorkspace) {
     setWorkspace(updatedWorkspace)
     onEstimationUpdated(updatedWorkspace.estimation)
-    setStatusMessage(
-      `Extraction completed (${updatedWorkspace.levels.length} unique level(s), ${updatedWorkspace.zones.length} zone(s)). Review and confirm in Stage 3.`,
-    )
+    if (updatedWorkspace.detected_mode === 'PILE_LAYOUT') {
+      setStatusMessage(
+        `Condition 2 extraction completed (${updatedWorkspace.pile_items.length} pile/cap item(s), ${updatedWorkspace.zones.length} polygon(s)). Verify piles and defaults in Stage 3.`,
+      )
+    } else {
+      setStatusMessage(
+        `Extraction completed (${updatedWorkspace.levels.length} unique level(s), ${updatedWorkspace.zones.length} zone(s)). Review and confirm in Stage 3.`,
+      )
+    }
     setSelectedStepIndex(2) // Advance to Stage 3 Civil Engineer Verification Gate
   }
 
@@ -579,19 +615,27 @@ export function ProjectWorkspaceShell({
             {/* Primary Stage Content (full 12 cols on Stage 4/5 approved; 9 cols on Stages 1–3) */}
             <div className={isFullWidthStage ? 'lg:col-span-12' : 'lg:col-span-9'}>
               {selectedStepIndex === 0 &&
-                (stage1View === 'STAGE_1B_UPLOAD' && workspace?.site_parameters ? (
+                (stage1View === 'STAGE_1B_UPLOAD' &&
+                (workspace?.site_parameters || selectedCondition === 'CONDITION_2_PILE_CAP') ? (
                   <UploadWorkspace
                     estimationId={activeEstimation.id}
-                    siteParameters={workspace.site_parameters}
-                    documents={workspace.documents ?? defaultEmptyDocs}
-                    plotCropBox={
-                      workspace.plot_crop_box ?? { x_min: 0, y_min: 0, x_max: 1, y_max: 1 }
+                    siteParameters={workspace?.site_parameters ?? null}
+                    activeCondition={
+                      selectedCondition ??
+                      workspace?.site_parameters?.extraction_condition ??
+                      'CONDITION_1_DIRECT'
                     }
-                    hasRightSideNotes={workspace.has_right_side_notes ?? false}
-                    plotImageWidthPx={workspace.plot_image_width_px ?? null}
-                    plotImageHeightPx={workspace.plot_image_height_px ?? null}
+                    documents={workspace?.documents ?? defaultEmptyDocs}
+                    plotCropBox={
+                      workspace?.plot_crop_box ?? { x_min: 0, y_min: 0, x_max: 1, y_max: 1 }
+                    }
+                    hasRightSideNotes={workspace?.has_right_side_notes ?? false}
+                    plotImageWidthPx={workspace?.plot_image_width_px ?? null}
+                    plotImageHeightPx={workspace?.plot_image_height_px ?? null}
                     externalSuccessBanner={stage1SavedBanner}
-                    onEditParameters={handleOpenEditParameters}
+                    onEditParameters={
+                      workspace?.site_parameters ? handleOpenEditParameters : undefined
+                    }
                     onChangeMode={handleOpenChangeModeFromUpload}
                     onDocumentsChanged={handleDocumentsChanged}
                     onWorkspaceUpdated={(updated) => {
@@ -612,12 +656,18 @@ export function ProjectWorkspaceShell({
                     direction={carouselDirection}
                     selectedCondition={selectedCondition}
                     selectedCondition1SubMode={selectedCondition1SubMode}
-                    hasSavedSiteParameters={Boolean(workspace?.site_parameters)}
+                    hasSavedSiteParameters={Boolean(
+                      workspace?.site_parameters ||
+                        workspace?.documents.structural_drawings.length,
+                    )}
                     onSelectCondition={handleSelectCondition}
                     onSelectCondition1SubMode={setSelectedCondition1SubMode}
                     onStepChange={handleCarouselStepChange}
                     onCancelToUpload={
-                      workspace?.site_parameters ? handleCancelModeChangeToUpload : undefined
+                      workspace?.site_parameters ||
+                      workspace?.documents.structural_drawings.length
+                        ? handleCancelModeChangeToUpload
+                        : undefined
                     }
                     stage1AContent={
                       <SiteParametersForm

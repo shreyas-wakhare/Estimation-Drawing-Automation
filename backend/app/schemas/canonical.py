@@ -25,6 +25,8 @@ from pydantic import (
 from app.core.config import DEFAULT_SUB_CONTRACTOR, LANDSCAPE_SHEET_GRID
 
 TWO_DECIMAL_PLACES = Decimal("0.01")
+CONDITION_2_DEFAULT_PCC_M = Decimal("0.15")
+CONDITION_2_DEFAULT_ROADBASE_M = Decimal("0.00")
 
 
 def _quantize_meters(value: Decimal) -> Decimal:
@@ -98,6 +100,15 @@ class DetectionSource(str, Enum):
     SHEET_NOTE = "SHEET_NOTE"
     ENGINEER_PIN = "ENGINEER_PIN"
     LEGEND_SWATCH = "LEGEND_SWATCH"
+    PILE_CAP = "PILE_CAP"
+
+
+class PileVerificationStatus(str, Enum):
+    """Per-pile Stage 3 verification state for Condition 2 (Pile Cap / Pile Layout)."""
+
+    PENDING = "PENDING"
+    VERIFIED = "VERIFIED"
+    EXCLUDED = "EXCLUDED"
 
 
 class DrawingExtractionMode(str, Enum):
@@ -587,6 +598,120 @@ class UniqueLevel(BaseModel):
     confidence: ConfidenceLevel = ConfidenceLevel.HIGH
     needs_review: bool = False
     formula_audit: str | None = None
+    # Optional Condition 2 (Pile Cap / Pile Layout) engineering metadata
+    pile_tag: str | None = None
+    top_level_m: MeterDecimal | None = None
+    thickness_m: MeterDecimal | None = None
+    pcc_thickness_m: MeterDecimal | None = None
+    roadbase_thickness_m: MeterDecimal | None = None
+    verification_status: PileVerificationStatus | None = None
+    is_verified: bool = False
+    is_excluded: bool = False
+    computed_excavation_level_dmd: MeterDecimal | None = None
+
+
+class Condition2DefaultsConfig(BaseModel):
+    """Global Stage 3 defaults strip configuration for Condition 2 (Pile Cap / Pile Layout)."""
+
+    datum_mode: SiteDatumMode = SiteDatumMode.DMD_DIRECT
+    datum_offset_m: MeterDecimal = Decimal("0.00")
+    datum_label: str | None = Field(default=None, max_length=80)
+    gwt_dmd: MeterDecimal | None = None
+    egl_dmd: MeterDecimal | None = None
+    default_pcc_thickness_m: MeterDecimal = Field(
+        default=CONDITION_2_DEFAULT_PCC_M,
+        ge=Decimal("0"),
+    )
+    default_roadbase_thickness_m: MeterDecimal = Field(
+        default=CONDITION_2_DEFAULT_ROADBASE_M,
+        ge=Decimal("0"),
+    )
+    plot_length_m: MeterDecimal | None = Field(default=None, gt=Decimal("0"))
+    plot_width_m: MeterDecimal | None = Field(default=None, gt=Decimal("0"))
+    plot_area_sqm: MeterDecimal | None = Field(default=None, gt=Decimal("0"))
+
+    @model_validator(mode="after")
+    def _normalize_defaults(self) -> Condition2DefaultsConfig:
+        if self.datum_mode == SiteDatumMode.DMD_DIRECT:
+            self.datum_offset_m = Decimal("0.00")
+            self.datum_label = None
+        if self.plot_length_m is not None and self.plot_width_m is not None:
+            self.plot_area_sqm = _quantize_meters(self.plot_length_m * self.plot_width_m)
+        return self
+
+
+class Condition2DefaultsUpdateRequest(Condition2DefaultsConfig):
+    """Payload for `PUT /api/estimations/{id}/pile-defaults` with guarded verified-row recalculation."""
+
+    recalculate_verified: bool = Field(
+        default=False,
+        description=(
+            "When False (default), updates only un-ticked PENDING rows and preserves VERIFIED locks. "
+            "When True, recalculates all non-excluded rows including VERIFIED rows."
+        ),
+    )
+
+
+class PileCapItem(BaseModel):
+    """Single detected or manually added pile/cap entry in Condition 2 Stage 3 verification."""
+
+    pile_id: str
+    pile_tag: str = Field(..., min_length=1, max_length=120)
+    top_level_m: MeterDecimal | None = None
+    thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    pcc_thickness_m: MeterDecimal = Field(default=CONDITION_2_DEFAULT_PCC_M, ge=Decimal("0"))
+    roadbase_thickness_m: MeterDecimal = Field(
+        default=CONDITION_2_DEFAULT_ROADBASE_M,
+        ge=Decimal("0"),
+    )
+    datum_offset_m: MeterDecimal = Decimal("0.00")
+    explicit_dmd: bool = False
+    computed_excavation_level_dmd: MeterDecimal | None = None
+    required_drawdown_m: MeterDecimal = Decimal("0.00")
+    verification_status: PileVerificationStatus = PileVerificationStatus.PENDING
+    is_verified: bool = False
+    is_excluded: bool = False
+    color_hex: str = Field(default="#2563EB", pattern=r"^#[0-9A-Fa-f]{6}$")
+    x_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    y_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    pin_ids: list[str] = Field(default_factory=list)
+    zone_ids: list[str] = Field(default_factory=list)
+    zones_count: int = Field(default=0, ge=0)
+    net_area_sqm: MeterDecimal = Decimal("0.00")
+    detection_source: str = DetectionSource.PILE_CAP.value
+    confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM
+    formula_audit: str | None = None
+    raw_text: str | None = None
+
+
+class CreatePileItemRequest(BaseModel):
+    """Payload for `POST /api/estimations/{id}/piles` to add a manual pile/cap row or pin."""
+
+    pile_tag: str = Field(..., min_length=1, max_length=120)
+    top_level_m: MeterDecimal | None = None
+    thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    pcc_thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    roadbase_thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    explicit_dmd: bool = False
+    color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    x_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    y_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    zone_ids: list[str] = Field(default_factory=list)
+    verification_status: PileVerificationStatus = PileVerificationStatus.PENDING
+
+
+class UpdatePileItemRequest(BaseModel):
+    """Payload for `PATCH /api/estimations/{id}/piles/{pile_id}` (4-field edits + ✓/✗ actions)."""
+
+    pile_tag: str | None = Field(default=None, min_length=1, max_length=120)
+    top_level_m: MeterDecimal | None = None
+    thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    pcc_thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    roadbase_thickness_m: MeterDecimal | None = Field(default=None, ge=Decimal("0"))
+    explicit_dmd: bool | None = None
+    color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    zone_ids: list[str] | None = None
+    verification_status: PileVerificationStatus | None = None
 
 
 class ApproveLevelItem(BaseModel):
@@ -601,6 +726,17 @@ class ApproveLevelItem(BaseModel):
     y_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     detection_source: str | None = None
     zone_ids: list[str] = Field(default_factory=list)
+    # Optional Condition 2 pile audit metadata
+    pile_id: str | None = None
+    pile_tag: str | None = None
+    top_level_m: MeterDecimal | None = None
+    thickness_m: MeterDecimal | None = None
+    pcc_thickness_m: MeterDecimal | None = None
+    roadbase_thickness_m: MeterDecimal | None = None
+    verification_status: PileVerificationStatus | None = None
+    is_verified: bool = False
+    is_excluded: bool = False
+    computed_excavation_level_dmd: MeterDecimal | None = None
 
 
 class ApplyDatumOffsetRequest(BaseModel):
@@ -744,6 +880,8 @@ class EstimationWorkspace(BaseModel):
     levels: list[UniqueLevel] = Field(default_factory=list)
     pins: list[LevelPin] = Field(default_factory=list)
     zones: list[PlotZone] = Field(default_factory=list)
+    pile_items: list[PileCapItem] = Field(default_factory=list)
+    pile_defaults: Condition2DefaultsConfig | None = None
     warnings: list[str] = Field(default_factory=list)
     engineer_notes: list[str] = Field(default_factory=list)
     is_engineer_approved: bool = False

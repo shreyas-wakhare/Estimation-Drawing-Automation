@@ -30,6 +30,10 @@ from app.domains.drawing_extraction.condition1_box_grouper import (
 from app.domains.drawing_extraction.condition1_legend_matcher import (
     run_condition1_legend_swatch_pipeline,
 )
+from app.domains.drawing_extraction.condition2_pile_extractor import (
+    Condition2ExtractionResult,
+    run_condition2_pile_extraction,
+)
 from app.domains.drawing_extraction.datum_resolver import (
     apply_datum_offset,
     resolve_sheet_datum,
@@ -570,4 +574,39 @@ class DrawingExtractionRouter:
             site_parameters=site_parameters,
             skip_box_ocr=skip_box_ocr or used_dwg_fallback,
         )
+        return result, content, used_dwg_fallback
+
+    def extract_condition2_pile_layout(
+        self,
+        file_paths: list[Path],
+        plot_image_path: Path | None,
+        plot_width_px: int,
+        plot_height_px: int,
+        natural_water_level_dmd: Decimal | None,
+        primary_crop_box: PlotCropBox | None = None,
+        sheet_notes_text: str | None = None,
+        site_parameters: SiteParametersConfig | None = None,
+        skip_ocr: bool = False,
+    ) -> tuple[Condition2ExtractionResult, DrawingDocumentContent, bool]:
+        """Execute Condition 2 (Pile Cap / Pile Layout) polygon + pile extraction pipeline."""
+        content, used_dwg_fallback = load_drawing_documents(
+            file_paths,
+            primary_crop_box=primary_crop_box,
+            sheet_notes_text=sheet_notes_text,
+        )
+        primary_path = file_paths[0] if file_paths else None
+        result = run_condition2_pile_extraction(
+            primary_drawing_path=primary_path,
+            plot_image_path=plot_image_path,
+            content=content,
+            plot_width_px=plot_width_px,
+            plot_height_px=plot_height_px,
+            natural_water_level_dmd=natural_water_level_dmd,
+            crop_box=primary_crop_box,
+            sheet_notes_text=sheet_notes_text,
+            site_parameters=site_parameters,
+            skip_ocr=skip_ocr or used_dwg_fallback,
+        )
+        if used_dwg_fallback:
+            result.warnings.insert(0, DWG_FALLBACK_NOTICE)
         return result, content, used_dwg_fallback

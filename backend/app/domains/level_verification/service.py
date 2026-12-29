@@ -52,10 +52,13 @@ from app.domains.level_verification.sorter import (
 from app.domains.soil_analysis.parser import parse_soil_report_pdf
 from app.domains.soil_analysis.schemas import SoilData
 from app.schemas.canonical import (
+    CONDITION_2_DEFAULT_PCC_M,
+    CONDITION_2_DEFAULT_ROADBASE_M,
     EXTRACTION_CONDITION_TO_MODE,
     ApplyDatumOffsetRequest,
     ApproveLevelsPayload,
     Condition1SubMode,
+    Condition2DefaultsConfig,
     ConfidenceLevel,
     CropPlotRequest,
     DatumStatus,
@@ -68,6 +71,7 @@ from app.schemas.canonical import (
     ExtractionCondition,
     LevelPin,
     NormalizedPoint,
+    PileCapItem,
     PixelPoint,
     PlotCropBox,
     PlotZone,
@@ -127,6 +131,30 @@ def _parse_site_parameters(
         return None
     try:
         return SiteParametersConfig.model_validate_json(state.site_parameters_json)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _parse_pile_items(
+    state: EstimationWorkspaceStateRecord | None,
+) -> list[PileCapItem]:
+    """Deserialize persisted Condition 2 `PileCapItem` list."""
+    if state is None or not state.pile_items_json:
+        return []
+    try:
+        return [PileCapItem.model_validate(item) for item in json.loads(state.pile_items_json)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _parse_pile_defaults(
+    state: EstimationWorkspaceStateRecord | None,
+) -> Condition2DefaultsConfig | None:
+    """Deserialize persisted Condition 2 global Stage 3 defaults config."""
+    if state is None or not state.pile_defaults_json:
+        return None
+    try:
+        return Condition2DefaultsConfig.model_validate_json(state.pile_defaults_json)
     except Exception:  # noqa: BLE001
         return None
 
@@ -647,6 +675,15 @@ def run_extraction(
     elif soil_record is not None:
         soil_path = resolve_stored_document_path(estimation_id, soil_record.stored_filename)
         soil_data = parse_soil_report_pdf(soil_path)
+    elif requested_mode == DrawingExtractionMode.PILE_LAYOUT:
+        soil_data = SoilData(
+            confidence=ConfidenceLevel.MEDIUM,
+            needs_review=True,
+            extraction_notes=[
+                "Condition 2 direct upload active: verify Datum, Natural Water Level (GWT), and "
+                "default PCC (0.15m) in the Stage 3 Global Defaults strip."
+            ],
+        )
     else:
         soil_data = SoilData(
             confidence=ConfidenceLevel.LOW,
@@ -740,17 +777,54 @@ def run_extraction(
             state.plot_image_width_px = w_px
             state.plot_image_height_px = h_px
 
+        # Condition 2 (CONDITION_2_PILE_CAP / PILE_LAYOUT): Polygon + Pile extraction pipeline
+        use_condition2_pile_engine = (
+            requested_mode == DrawingExtractionMode.PILE_LAYOUT
+            or (
+                site_params is not None
+                and site_params.extraction_condition == ExtractionCondition.CONDITION_2_PILE_CAP
+            )
+        )
         # Condition 1 (CONDITION_1_DIRECT): Route cleanly across sub-modes
         # (`1.1` Direct Labels baseline, `1.2` Embedded Legend Swatch Matcher).
         use_condition1_box_first = (
-            (
-                site_params is not None
-                and site_params.extraction_condition == ExtractionCondition.CONDITION_1_DIRECT
+            not use_condition2_pile_engine
+            and (
+                (
+                    site_params is not None
+                    and site_params.extraction_condition == ExtractionCondition.CONDITION_1_DIRECT
+                )
+                or requested_mode == DrawingExtractionMode.DIRECT_EXCAVATION
+                or condition1_sub_mode_override is not None
             )
-            or requested_mode == DrawingExtractionMode.DIRECT_EXCAVATION
-            or condition1_sub_mode_override is not None
         )
         used_box_first_result = False
+        pile_items: list[PileCapItem] = []
+        pile_defaults: Condition2DefaultsConfig | None = None
+
+        if use_condition2_pile_engine:
+            c2_result, _c2_content, _c2_dwg_fb = router_engine.extract_condition2_pile_layout(
+                file_paths=drawing_paths,
+                plot_image_path=plot_base_path,
+                plot_width_px=state.plot_image_width_px or 2400,
+                plot_height_px=state.plot_image_height_px or 1697,
+                natural_water_level_dmd=soil_data.natural_water_level_dmd,
+                primary_crop_box=active_crop_box,
+                sheet_notes_text=state.sheet_notes_text,
+                site_parameters=site_params,
+            )
+            detected_mode = DrawingExtractionMode.PILE_LAYOUT
+            formula_summary = c2_result.formula_summary
+            warnings.extend(c2_result.warnings)
+            unique_levels = c2_result.levels
+            pins = c2_result.pins
+            zones = c2_result.zones
+            pile_items = c2_result.pile_items
+            pile_defaults = c2_result.pile_defaults
+            datum_status_val = c2_result.datum_status.value
+            datum_offset_str = f"{quantize_m(c2_result.datum_offset_m):.2f}"
+            datum_rule_summary = c2_result.datum_rule_summary
+            used_box_first_result = True
 
         if use_condition1_box_first:
             box_result, _box_doc_content, _used_dwg_fb = router_engine.extract_condition1_box_grouped(
@@ -829,6 +903,15 @@ def run_extraction(
         unique_levels = []
         pins = []
         zones = []
+        pile_items = []
+        pile_defaults = (
+            Condition2DefaultsConfig(
+                gwt_dmd=soil_data.natural_water_level_dmd,
+                egl_dmd=soil_data.existing_ground_level_dmd,
+            )
+            if requested_mode == DrawingExtractionMode.PILE_LAYOUT
+            else None
+        )
         datum_status_val = DatumStatus.DMD_DIRECT.value
         datum_offset_str = "0.00"
         datum_rule_summary = None
@@ -846,6 +929,8 @@ def run_extraction(
     state.levels_json = json.dumps([lvl.model_dump(mode="json") for lvl in unique_levels])
     state.pins_json = json.dumps([p.model_dump(mode="json") for p in pins])
     state.zones_json = json.dumps([z.model_dump(mode="json") for z in zones])
+    state.pile_items_json = json.dumps([p.model_dump(mode="json") for p in pile_items])
+    state.pile_defaults_json = pile_defaults.model_dump_json() if pile_defaults else None
     state.warnings_json = json.dumps(warnings)
     state.is_engineer_approved = False
     state.approved_at = None
@@ -881,6 +966,36 @@ def get_workspace(db: Session, estimation_id: str) -> EstimationWorkspace:
     levels = [UniqueLevel.model_validate(item) for item in json.loads(state.levels_json or "[]")]
     pins = [LevelPin.model_validate(item) for item in json.loads(state.pins_json or "[]")]
     zones = [PlotZone.model_validate(item) for item in json.loads(state.zones_json or "[]")]
+    pile_items = _parse_pile_items(state)
+    pile_defaults = _parse_pile_defaults(state)
+    if pile_defaults is None and state.detected_mode == DrawingExtractionMode.PILE_LAYOUT.value:
+        site_p = _parse_site_parameters(state)
+        soil_gwt = (
+            quantize_m(Decimal(str(soil_dict["natural_water_level_dmd"])))
+            if soil_dict and soil_dict.get("natural_water_level_dmd") is not None
+            else None
+        )
+        pile_defaults = Condition2DefaultsConfig(
+            datum_mode=(
+                site_p.datum_mode
+                if site_p
+                else (
+                    SiteDatumMode.LOCAL_OFFSET
+                    if Decimal(state.datum_offset_m or "0.00") != Decimal("0.00")
+                    else SiteDatumMode.DMD_DIRECT
+                )
+            ),
+            datum_offset_m=quantize_m(Decimal(state.datum_offset_m or "0.00")),
+            datum_label=site_p.datum_label if site_p else None,
+            gwt_dmd=soil_gwt,
+            default_pcc_thickness_m=(
+                site_p.default_pcc_thickness_m if site_p else CONDITION_2_DEFAULT_PCC_M
+            ),
+            default_roadbase_thickness_m=CONDITION_2_DEFAULT_ROADBASE_M,
+            plot_length_m=site_p.plot_length_m if site_p else None,
+            plot_width_m=site_p.plot_width_m if site_p else None,
+            plot_area_sqm=site_p.plot_area_sqm if site_p else None,
+        )
     warnings = list(json.loads(state.warnings_json or "[]"))
     engineer_notes = list(json.loads(state.engineer_notes_json or "[]"))
 
@@ -915,6 +1030,8 @@ def get_workspace(db: Session, estimation_id: str) -> EstimationWorkspace:
         levels=levels,
         pins=pins,
         zones=zones,
+        pile_items=pile_items,
+        pile_defaults=pile_defaults,
         warnings=warnings,
         engineer_notes=engineer_notes,
         is_engineer_approved=state.is_engineer_approved,
@@ -1302,6 +1419,15 @@ def approve_levels(
                 confidence=ConfidenceLevel.HIGH,
                 needs_review=False,
                 formula_audit=f"Engineer verified: {q_elev:+.2f} m DMD (Drawdown {drawdown:.2f} m)",
+                pile_tag=primary_item.pile_tag,
+                top_level_m=primary_item.top_level_m,
+                thickness_m=primary_item.thickness_m,
+                pcc_thickness_m=primary_item.pcc_thickness_m,
+                roadbase_thickness_m=primary_item.roadbase_thickness_m,
+                verification_status=primary_item.verification_status,
+                is_verified=bool(primary_item.is_verified or primary_item.pile_tag),
+                is_excluded=False,
+                computed_excavation_level_dmd=primary_item.computed_excavation_level_dmd or q_elev,
             )
         )
 
@@ -1313,10 +1439,15 @@ def approve_levels(
         zone_to_new_level[reassignment.zone_id] = mapped_target
 
     level_by_id = {lvl.level_id: lvl for lvl in approved_levels}
+    excluded_zone_ids = {
+        zid for p in _parse_pile_items(state) if p.is_excluded for zid in p.zone_ids
+    }
 
-    # Remap surviving zones to their updated level_id, elevation, and color
+    # Remap surviving zones to their updated level_id, elevation, and color (skip excluded pile zones)
     updated_zones: list[PlotZone] = []
     for zone in existing_zones:
+        if zone.zone_id in excluded_zone_ids:
+            continue
         target_level_id = zone_to_new_level.get(
             zone.zone_id, old_to_new_level_id.get(zone.level_id)
         )

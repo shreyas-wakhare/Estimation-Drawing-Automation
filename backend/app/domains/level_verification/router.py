@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.storage import DwgValidationError, StorageValidationError
 from app.domains.estimations.service import EstimationNotFoundError
-from app.domains.level_verification import service
+from app.domains.level_verification import condition2_service, service
 from app.domains.level_verification.service import (
     DocumentNotFoundError,
     ExtractionPreconditionError,
@@ -17,12 +17,15 @@ from app.domains.level_verification.service import (
 from app.schemas.canonical import (
     ApplyDatumOffsetRequest,
     ApproveLevelsPayload,
+    Condition2DefaultsUpdateRequest,
+    CreatePileItemRequest,
     CropPlotRequest,
     DocumentListResponse,
     DrawingExtractionMode,
     EstimationWorkspace,
     ExtractionRequest,
     SiteParametersRequest,
+    UpdatePileItemRequest,
 )
 
 router = APIRouter(prefix="/api/estimations", tags=["Stages 1–3 — Upload, Extraction & Verification"])
@@ -208,6 +211,99 @@ def apply_datum_offset_endpoint(
             payload=payload,
         )
     except EstimationNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.put(
+    "/{estimation_id}/pile-defaults",
+    response_model=EstimationWorkspace,
+    summary="Condition 2 Stage 3: Update global Datum, GWT, default PCC (0.15m), Roadbase, and Plot Area",
+)
+def update_condition2_defaults_endpoint(
+    estimation_id: str,
+    payload: Condition2DefaultsUpdateRequest,
+    db: Session = Depends(get_db),
+) -> EstimationWorkspace:
+    try:
+        return condition2_service.update_condition2_defaults(
+            db=db,
+            estimation_id=estimation_id,
+            payload=payload,
+        )
+    except EstimationNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.post(
+    "/{estimation_id}/piles",
+    response_model=EstimationWorkspace,
+    status_code=status.HTTP_201_CREATED,
+    summary="Condition 2 Stage 3: Add a manual pile/cap row or canvas pin",
+)
+def create_condition2_pile_endpoint(
+    estimation_id: str,
+    payload: CreatePileItemRequest,
+    db: Session = Depends(get_db),
+) -> EstimationWorkspace:
+    try:
+        return condition2_service.create_condition2_pile_item(
+            db=db,
+            estimation_id=estimation_id,
+            payload=payload,
+        )
+    except EstimationNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.patch(
+    "/{estimation_id}/piles/{pile_id}",
+    response_model=EstimationWorkspace,
+    summary="Condition 2 Stage 3: Update a pile row's 4 fields (Top/Thickness/PCC/Roadbase) and ✓/✗ status",
+)
+def update_condition2_pile_endpoint(
+    estimation_id: str,
+    pile_id: str,
+    payload: UpdatePileItemRequest,
+    db: Session = Depends(get_db),
+) -> EstimationWorkspace:
+    try:
+        return condition2_service.update_condition2_pile_item(
+            db=db,
+            estimation_id=estimation_id,
+            pile_id=pile_id,
+            payload=payload,
+        )
+    except (EstimationNotFoundError, DocumentNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.delete(
+    "/{estimation_id}/piles/{pile_id}",
+    response_model=EstimationWorkspace,
+    summary="Condition 2 Stage 3: Delete a pile/cap row",
+)
+def delete_condition2_pile_endpoint(
+    estimation_id: str,
+    pile_id: str,
+    db: Session = Depends(get_db),
+) -> EstimationWorkspace:
+    try:
+        return condition2_service.delete_condition2_pile_item(
+            db=db,
+            estimation_id=estimation_id,
+            pile_id=pile_id,
+        )
+    except (EstimationNotFoundError, DocumentNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 

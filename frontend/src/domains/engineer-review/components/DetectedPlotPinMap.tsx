@@ -1,74 +1,153 @@
 import { useRef, useState, type MouseEvent } from 'react'
-import { Crosshair, Image as ImageIcon, MapPin, PlusCircle } from 'lucide-react'
-import type { LevelPin } from '../../../shared/types/estimation'
+import { Check, Crosshair, Image as ImageIcon, MapPin, PlusCircle, X } from 'lucide-react'
+import type { LevelPin, PileCapItem, PlotZone } from '../../../shared/types/estimation'
 import type { EditableLevelRow } from './LevelsReviewTable'
 
 interface DetectedPlotPinMapProps {
   plotPreviewUrl: string | null
   rows: EditableLevelRow[]
   pins?: LevelPin[]
+  zones?: PlotZone[]
+  pileItems?: PileCapItem[]
   levelElevationDrafts: Record<string, string>
   selectedRowKey: string | null
+  selectedPileId?: string | null
+  hoveredPileId?: string | null
   onSelectRow: (rowKey: string) => void
+  onSelectPile?: (pileId: string) => void
+  onHoverPile?: (pileId: string | null) => void
   onDropNewPin: (xRatio: number, yRatio: number) => void
   disabled?: boolean
 }
 
 interface RenderedPinMarker {
   markerKey: string
-  rowKey: string
+  targetKey: string
+  isPileMarker: boolean
   displayNumber: number
+  badgeText: string
   colorHex: string
   xRatio: number
   yRatio: number
   label: string
+  elevationLabel: string
+  status?: 'PENDING' | 'VERIFIED' | 'EXCLUDED'
 }
 
 export function DetectedPlotPinMap({
   plotPreviewUrl,
   rows,
   pins = [],
+  zones = [],
+  pileItems = [],
   levelElevationDrafts,
   selectedRowKey,
+  selectedPileId = null,
+  hoveredPileId = null,
   onSelectRow,
+  onSelectPile,
+  onHoverPile,
   onDropNewPin,
   disabled = false,
 }: DetectedPlotPinMapProps) {
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [dropMode, setDropMode] = useState(false)
 
-  // Render every grouped box pin from `workspace.pins` linked to its editable level row,
-  // falling back to row.xRatio/yRatio for manually dropped Stage 3 pins.
-  const markers: RenderedPinMarker[] = []
-  rows.forEach((row, idx) => {
-    const displayNumber = idx + 1
-    const matchedPins = row.originalLevelId
-      ? pins.filter((p) => p.level_id === row.originalLevelId)
-      : []
-    if (matchedPins.length > 0) {
-      matchedPins.forEach((pin) => {
-        markers.push({
-          markerKey: `${row.rowKey}-${pin.pin_id}`,
-          rowKey: row.rowKey,
-          displayNumber,
-          colorHex: row.colorHex,
-          xRatio: pin.x_ratio,
-          yRatio: pin.y_ratio,
-          label: `${row.levelId} (${pin.pin_id}): ${pin.raw_text || row.sourceMemberTag}`,
-        })
-      })
-    } else if (row.xRatio !== null && row.yRatio !== null) {
-      markers.push({
-        markerKey: `row-${row.rowKey}`,
-        rowKey: row.rowKey,
-        displayNumber,
-        colorHex: row.colorHex,
-        xRatio: row.xRatio,
-        yRatio: row.yRatio,
-        label: `${row.levelId}: ${row.sourceMemberTag}`,
-      })
-    }
+  const isPileMode = pileItems.length > 0 || Boolean(onSelectPile)
+
+  // Build map from zone_id -> owning PileCapItem for Condition 2 polygon cross-highlighting
+  const zoneIdToPile = new Map<string, PileCapItem>()
+  const pileById = new Map<string, PileCapItem>()
+  pileItems.forEach((pile) => {
+    pileById.set(pile.pile_id, pile)
+    pile.zone_ids.forEach((zid) => zoneIdToPile.set(zid, pile))
   })
+
+  // Render pins for Condition 2 (pile items + individual pile pins) OR Condition 1 (level rows)
+  const markers: RenderedPinMarker[] = []
+  if (isPileMode) {
+    const pinById = new Map(pins.map((p) => [p.pin_id, p]))
+    pileItems.forEach((pile, idx) => {
+      const displayNumber = idx + 1
+      const elevStr = pile.computed_excavation_level_dmd
+        ? `${pile.computed_excavation_level_dmd} M DMD`
+        : 'Pending Input'
+      const linkedPins = pile.pin_ids
+        .map((pid) => pinById.get(pid))
+        .filter((p): p is LevelPin => Boolean(p))
+
+      if (linkedPins.length > 0) {
+        linkedPins.forEach((pin) => {
+          markers.push({
+            markerKey: `${pile.pile_id}-${pin.pin_id}`,
+            targetKey: pile.pile_id,
+            isPileMarker: true,
+            displayNumber,
+            badgeText: pile.is_verified ? '✓' : pile.is_excluded ? '✗' : `#${displayNumber}`,
+            colorHex: pile.color_hex,
+            xRatio: pin.x_ratio,
+            yRatio: pin.y_ratio,
+            label: `${pile.pile_tag} (${pin.raw_text || pin.pin_id})`,
+            elevationLabel: elevStr,
+            status: pile.verification_status,
+          })
+        })
+      } else if (pile.x_ratio !== null && pile.y_ratio !== null) {
+        markers.push({
+          markerKey: `pile-${pile.pile_id}`,
+          targetKey: pile.pile_id,
+          isPileMarker: true,
+          displayNumber,
+          badgeText: pile.is_verified ? '✓' : pile.is_excluded ? '✗' : `#${displayNumber}`,
+          colorHex: pile.color_hex,
+          xRatio: pile.x_ratio,
+          yRatio: pile.y_ratio,
+          label: pile.pile_tag,
+          elevationLabel: elevStr,
+          status: pile.verification_status,
+        })
+      }
+    })
+  } else {
+    rows.forEach((row, idx) => {
+      const displayNumber = idx + 1
+      const elevStr = levelElevationDrafts[row.rowKey]
+        ? `${levelElevationDrafts[row.rowKey]} M DMD`
+        : '— M DMD'
+      const matchedPins = row.originalLevelId
+        ? pins.filter((p) => p.level_id === row.originalLevelId)
+        : []
+      if (matchedPins.length > 0) {
+        matchedPins.forEach((pin) => {
+          markers.push({
+            markerKey: `${row.rowKey}-${pin.pin_id}`,
+            targetKey: row.rowKey,
+            isPileMarker: false,
+            displayNumber,
+            badgeText: `#${displayNumber}`,
+            colorHex: row.colorHex,
+            xRatio: pin.x_ratio,
+            yRatio: pin.y_ratio,
+            label: `${row.levelId} (${pin.pin_id}): ${pin.raw_text || row.sourceMemberTag}`,
+            elevationLabel: elevStr,
+          })
+        })
+      } else if (row.xRatio !== null && row.yRatio !== null) {
+        markers.push({
+          markerKey: `row-${row.rowKey}`,
+          targetKey: row.rowKey,
+          isPileMarker: false,
+          displayNumber,
+          badgeText: `#${displayNumber}`,
+          colorHex: row.colorHex,
+          xRatio: row.xRatio,
+          yRatio: row.yRatio,
+          label: `${row.levelId}: ${row.sourceMemberTag}`,
+          elevationLabel: elevStr,
+        })
+      }
+    })
+  }
 
   function handleCanvasClick(event: MouseEvent<HTMLDivElement>) {
     if (!dropMode || disabled) {
@@ -95,18 +174,26 @@ export function DetectedPlotPinMap({
           <MapPin className="h-4 w-4 text-[#0f2952]" />
           <div>
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-              Detected Level Pins on Cropped Plot (2400px HD)
+              {isPileMode
+                ? 'Detected Pile-Cap Polygons & Individual Pile Pins (2400px HD)'
+                : 'Detected Level Pins on Cropped Plot (2400px HD)'}
             </h3>
             <p className="text-[11px] text-slate-500">
-              Click any row or pin to cross-highlight. Drop a new pin directly on the plot to add a
-              missing level at its exact coordinate.
+              {isPileMode
+                ? 'Click any polygon, pile pin, or table row to cross-highlight and expand its 4 calculation fields. Drop a new pin on the plot to add a manual pile.'
+                : 'Click any row or pin to cross-highlight. Drop a new pin directly on the plot to add a missing level at its exact coordinate.'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isPileMode && (
+            <span className="rounded bg-sky-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-[#0f2952] ring-1 ring-sky-200">
+              {zones.length} polygon(s)
+            </span>
+          )}
           <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
-            {markers.length} box pin(s)
+            {markers.length} {isPileMode ? 'pile pin(s)' : 'box pin(s)'}
           </span>
           <button
             type="button"
@@ -126,7 +213,7 @@ export function DetectedPlotPinMap({
             ) : (
               <>
                 <PlusCircle className="h-3.5 w-3.5 text-[#0f2952]" />
-                Drop Pin on Plot
+                {isPileMode ? 'Drop Pile Pin on Plot' : 'Drop Pin on Plot'}
               </>
             )}
           </button>
@@ -144,33 +231,117 @@ export function DetectedPlotPinMap({
             <img
               ref={imgRef}
               src={plotPreviewUrl}
-              alt="Detected Excavation Level Pin Map"
+              alt={
+                isPileMode
+                  ? 'Detected Pile-Cap Polygons and Pile Pins'
+                  : 'Detected Excavation Level Pin Map'
+              }
               draggable={false}
-              className="block max-h-[380px] w-auto max-w-full object-contain"
+              className="block max-h-[420px] w-auto max-w-full object-contain"
             />
 
-            {/* Numbered Color-Coded Pins (All Grouped Box Centroids Share Level Color & #) */}
+            {/* Synchronized SVG Polygon Overlay for Condition 2 Pile-Cap Cross-Highlighting */}
+            {isPileMode && zones.length > 0 && (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 z-10 h-full w-full"
+              >
+                {zones.map((zone) => {
+                  const ownerPile =
+                    zoneIdToPile.get(zone.zone_id) ?? pileById.get(zone.level_id) ?? null
+                  const ownerId = ownerPile?.pile_id ?? null
+                  const isHighlighted =
+                    ownerId !== null && (ownerId === selectedPileId || ownerId === hoveredPileId)
+                  const isExcluded = Boolean(ownerPile?.is_excluded)
+                  const ptsAttr = zone.points
+                    .map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`)
+                    .join(' ')
+
+                  return (
+                    <polygon
+                      key={zone.zone_id}
+                      points={ptsAttr}
+                      fill={isExcluded ? '#94A3B8' : (ownerPile?.color_hex ?? zone.color_hex)}
+                      fillOpacity={isExcluded ? 0.14 : isHighlighted ? 0.5 : 0.28}
+                      stroke={isHighlighted ? '#F59E0B' : '#0F172A'}
+                      strokeWidth={isHighlighted ? 0.65 : 0.3}
+                      strokeDasharray={isExcluded ? '1.2 1.2' : undefined}
+                      className={
+                        !dropMode && ownerId
+                          ? 'pointer-events-auto cursor-pointer transition-opacity'
+                          : 'pointer-events-none'
+                      }
+                      onMouseEnter={() => {
+                        if (!dropMode && ownerId && onHoverPile) {
+                          onHoverPile(ownerId)
+                        }
+                      }}
+                      onMouseLeave={() => {
+                        if (!dropMode && onHoverPile) {
+                          onHoverPile(null)
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (dropMode || !ownerId || !onSelectPile) {
+                          return
+                        }
+                        e.stopPropagation()
+                        onSelectPile(ownerId)
+                      }}
+                    >
+                      <title>
+                        {ownerPile
+                          ? `${ownerPile.pile_tag} (${zone.area_sqm} m²)`
+                          : `${zone.source_tag} (${zone.area_sqm} m²)`}
+                      </title>
+                    </polygon>
+                  )
+                })}
+              </svg>
+            )}
+
+            {/* Numbered / Status-Coded Pins */}
             {markers.map((marker) => {
-              const isSelected = marker.rowKey === selectedRowKey
-              const elevStr = levelElevationDrafts[marker.rowKey] ?? ''
+              const isSelected = marker.isPileMarker
+                ? marker.targetKey === selectedPileId
+                : marker.targetKey === selectedRowKey
+              const isHovered = marker.isPileMarker && marker.targetKey === hoveredPileId
+              const isActive = isSelected || isHovered
+              const isExcluded = marker.status === 'EXCLUDED'
+
               return (
                 <button
                   key={marker.markerKey}
                   type="button"
+                  onMouseEnter={() => {
+                    if (marker.isPileMarker && onHoverPile) {
+                      onHoverPile(marker.targetKey)
+                    }
+                  }}
+                  onMouseLeave={() => {
+                    if (marker.isPileMarker && onHoverPile) {
+                      onHoverPile(null)
+                    }
+                  }}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onSelectRow(marker.rowKey)
+                    if (marker.isPileMarker && onSelectPile) {
+                      onSelectPile(marker.targetKey)
+                    } else {
+                      onSelectRow(marker.targetKey)
+                    }
                   }}
-                  title={`#${marker.displayNumber} ${marker.label} (${elevStr || '—'} M DMD) @ (${Math.round(marker.xRatio * 100)}%, ${Math.round(marker.yRatio * 100)}%)`}
+                  title={`${marker.label} (${marker.elevationLabel}) @ (${Math.round(marker.xRatio * 100)}%, ${Math.round(marker.yRatio * 100)}%)`}
                   style={{
                     left: `${marker.xRatio * 100}%`,
                     top: `${marker.yRatio * 100}%`,
                   }}
                   className={`group absolute -translate-x-1/2 -translate-y-1/2 transition ${
-                    isSelected ? 'z-30 scale-125' : 'z-20 hover:z-30 hover:scale-110'
-                  }`}
+                    isActive ? 'z-30 scale-125' : 'z-20 hover:z-30 hover:scale-110'
+                  } ${isExcluded ? 'opacity-50' : ''}`}
                 >
-                  {isSelected && (
+                  {isActive && (
                     <span
                       className="absolute inset-0 -m-1.5 animate-ping rounded-full opacity-50"
                       style={{ backgroundColor: marker.colorHex }}
@@ -178,15 +349,28 @@ export function DetectedPlotPinMap({
                   )}
                   <span
                     className={`relative flex h-6 min-w-6 items-center justify-center rounded-full border-2 px-1 font-mono text-[10px] font-bold text-white shadow-md ${
-                      isSelected ? 'border-slate-950 ring-2 ring-amber-300' : 'border-white'
+                      isActive ? 'border-slate-950 ring-2 ring-amber-300' : 'border-white'
                     }`}
-                    style={{ backgroundColor: marker.colorHex }}
+                    style={{
+                      backgroundColor:
+                        marker.status === 'VERIFIED'
+                          ? '#059669'
+                          : isExcluded
+                            ? '#64748B'
+                            : marker.colorHex,
+                    }}
                   >
-                    #{marker.displayNumber}
+                    {marker.status === 'VERIFIED' ? (
+                      <Check className="h-3 w-3 stroke-[3]" />
+                    ) : isExcluded ? (
+                      <X className="h-3 w-3 stroke-[3]" />
+                    ) : (
+                      marker.badgeText
+                    )}
                   </span>
-                  {isSelected && (
+                  {isActive && (
                     <span className="pointer-events-none absolute top-7 left-1/2 -translate-x-1/2 rounded bg-slate-900 px-2 py-0.5 font-mono text-[10px] font-semibold text-white whitespace-nowrap shadow-md">
-                      {elevStr || '—'} M DMD
+                      {marker.label} · {marker.elevationLabel}
                     </span>
                   )}
                 </button>

@@ -85,6 +85,8 @@ def _ensure_workspace_state_columns(target_engine: Engine) -> None:
         ("datum_rule_summary", "VARCHAR(320)"),
         ("site_parameters_json", "TEXT"),
         ("pins_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("pile_items_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("pile_defaults_json", "TEXT"),
     ]
     with target_engine.begin() as conn:
         for col_name, col_ddl in migrations:

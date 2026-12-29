@@ -1,5 +1,8 @@
 import { AlertCircle, MapPin, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import type { ConfidenceLevel, DetectionSource } from '../../../shared/types/estimation'
+import { computeLiveDrawdown, parseFiniteNumber } from '../../../shared/utils/decimal'
+
+export { computeLiveDrawdown, parseFiniteNumber }
 
 export interface EditableLevelRow {
   rowKey: string
@@ -18,31 +21,6 @@ export interface EditableLevelRow {
   confidence: ConfidenceLevel
   needsReview: boolean
   formulaAudit: string | null
-}
-
-const STRICT_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/
-
-/**
- * Safely parse a raw decimal draft string to a finite number without mutating input state.
- * Returns `null` for incomplete or non-numeric strings (`""`, `"-"`, `"+"`, `"."`, `"abc"`).
- */
-export function parseFiniteNumber(raw: string): number | null {
-  const trimmed = raw.trim()
-  if (!trimmed || !STRICT_DECIMAL_RE.test(trimmed)) {
-    return null
-  }
-  const value = Number(trimmed)
-  return Number.isFinite(value) ? value : null
-}
-
-export function computeLiveDrawdown(gwtText: string, levelText: string): string {
-  const gwt = parseFiniteNumber(gwtText)
-  const lvl = parseFiniteNumber(levelText)
-  if (gwt === null || lvl === null) {
-    return '—'
-  }
-  const diff = Math.max(0, gwt - lvl)
-  return diff.toFixed(2)
 }
 
 function formatSourceBadge(source: string): { label: string; classes: string } {
