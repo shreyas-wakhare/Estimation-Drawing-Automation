@@ -24,7 +24,6 @@ and monochrome/colored raster scans:
 from __future__ import annotations
 
 import math
-import os
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -40,6 +39,7 @@ from shapely.geometry import (
 )
 from shapely.ops import unary_union
 
+from app.core.config import get_settings
 from app.domains.drawing_extraction.base import (
     DrawingDocumentContent,
     ExtractedCallout,
@@ -705,7 +705,7 @@ def extract_universal_elevation_anchors(
             )
 
     # Channel B: Shading-invariant luminance-flattened 3×3 tile OCR
-    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    gemini_key = get_settings().get_gemini_api_key()
     is_likely_shx_cad = drawing_primitives_count > 150 and len(layer1) < LAYER1_FAST_SHORT_CIRCUIT
     should_run_tile_scan = (
         not skip_tile_ocr
