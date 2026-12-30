@@ -83,11 +83,25 @@ def _sync_condition2_workspace_from_piles(
         for zid in pile.zone_ids:
             zone_owner[zid] = pile
 
-    # Group active (non-excluded) computed piles into canonical shallowest->deepest UniqueLevel rows
+    # Group active (non-excluded) computed piles into canonical shallowest->deepest UniqueLevel rows.
+    # Keep unverified optional Raft rows isolated when active pile-cap rows exist so Rafts stay
+    # uncolored by default until explicitly verified (✓) by the engineer.
+    def _is_optional_unverified_raft(pile: PileCapItem) -> bool:
+        return pile.pile_tag.strip().upper().startswith("RAFT") and not pile.is_verified
+
+    has_non_raft_computed = any(
+        not p.is_excluded
+        and p.computed_excavation_level_dmd is not None
+        and not p.pile_tag.strip().upper().startswith("RAFT")
+        for p in sorted_piles
+    )
+
     computed_active = [
         p
         for p in sorted_piles
-        if not p.is_excluded and p.computed_excavation_level_dmd is not None
+        if not p.is_excluded
+        and p.computed_excavation_level_dmd is not None
+        and not (has_non_raft_computed and _is_optional_unverified_raft(p))
     ]
     computed_active.sort(
         key=lambda p: p.computed_excavation_level_dmd or Decimal("-9999"),
@@ -104,9 +118,15 @@ def _sync_condition2_workspace_from_piles(
 
     pile_id_to_level: dict[str, UniqueLevel] = {}
     synced_levels: list[UniqueLevel] = []
+    used_level_colors: set[str] = set()
     for idx, (q_elev, members) in enumerate(merged_clusters):
         level_id = f"Level {idx + 1:02d}"
         primary = members[0]
+        # Prefer a verified/non-slate member color if available; avoid duplicate colors across levels
+        chosen_color = primary.color_hex.upper()
+        if chosen_color == "#64748B" or chosen_color in used_level_colors:
+            chosen_color = assign_level_color(idx, used_level_colors).upper()
+        used_level_colors.add(chosen_color)
         tags: list[str] = []
         all_pin_ids: list[str] = []
         for m in members:
@@ -133,7 +153,7 @@ def _sync_condition2_workspace_from_piles(
             datum_offset_m=primary.datum_offset_m,
             source_member_tag=", ".join(tags)[:200],
             required_drawdown_m=drawdown,
-            color_hex=primary.color_hex.upper(),
+            color_hex=chosen_color,
             x_ratio=primary.x_ratio,
             y_ratio=primary.y_ratio,
             detection_source=primary.detection_source,
@@ -160,7 +180,7 @@ def _sync_condition2_workspace_from_piles(
         for m in members:
             pile_id_to_level[m.pile_id] = lvl
 
-    # Update zones with latest pile colors/levels and recompute nested net areas
+    # Update zones with unified per-level color & elevation and recompute nested net areas
     updated_zones: list[PlotZone] = []
     for z in existing_zones:
         owner = zone_owner.get(z.zone_id)
@@ -179,7 +199,7 @@ def _sync_condition2_workspace_from_piles(
                         else (owner.computed_excavation_level_dmd or Decimal("0.00"))
                     ),
                     "datum_offset_m": owner.datum_offset_m,
-                    "color_hex": owner.color_hex.upper(),
+                    "color_hex": (lvl.color_hex if lvl is not None else owner.color_hex).upper(),
                 }
             )
         )
@@ -193,9 +213,11 @@ def _sync_condition2_workspace_from_piles(
         net_area = quantize_m(
             sum((zone_area_by_id.get(zid, Decimal("0.00")) for zid in p.zone_ids), Decimal("0.00"))
         )
+        lvl = pile_id_to_level.get(p.pile_id)
         final_piles.append(
             p.model_copy(
                 update={
+                    "color_hex": (lvl.color_hex if lvl is not None else p.color_hex).upper(),
                     "zones_count": len(p.zone_ids),
                     "net_area_sqm": net_area,
                 }

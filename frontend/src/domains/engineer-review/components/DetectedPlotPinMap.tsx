@@ -254,6 +254,12 @@ export function DetectedPlotPinMap({
                   const isHighlighted =
                     ownerId !== null && (ownerId === selectedPileId || ownerId === hoveredPileId)
                   const isExcluded = Boolean(ownerPile?.is_excluded)
+                  const isOptionalUnverifiedRaft = Boolean(
+                    ownerPile &&
+                      /^RAFT\b/i.test(ownerPile.pile_tag) &&
+                      !ownerPile.is_verified &&
+                      !ownerPile.is_excluded,
+                  )
                   const ptsAttr = zone.points
                     .map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`)
                     .join(' ')
@@ -262,11 +268,35 @@ export function DetectedPlotPinMap({
                     <polygon
                       key={zone.zone_id}
                       points={ptsAttr}
-                      fill={isExcluded ? '#94A3B8' : (ownerPile?.color_hex ?? zone.color_hex)}
-                      fillOpacity={isExcluded ? 0.14 : isHighlighted ? 0.5 : 0.28}
-                      stroke={isHighlighted ? '#F59E0B' : '#0F172A'}
-                      strokeWidth={isHighlighted ? 0.65 : 0.3}
-                      strokeDasharray={isExcluded ? '1.2 1.2' : undefined}
+                      fill={
+                        isExcluded || isOptionalUnverifiedRaft
+                          ? '#94A3B8'
+                          : (ownerPile?.color_hex ?? zone.color_hex)
+                      }
+                      fillOpacity={
+                        isExcluded
+                          ? 0.1
+                          : isOptionalUnverifiedRaft
+                            ? isHighlighted
+                              ? 0.18
+                              : 0.0
+                            : isHighlighted
+                              ? 0.62
+                              : 0.45
+                      }
+                      stroke={
+                        isHighlighted
+                          ? '#F59E0B'
+                          : isOptionalUnverifiedRaft
+                            ? '#64748B'
+                            : '#111827'
+                      }
+                      strokeWidth={
+                        isHighlighted ? 0.65 : isOptionalUnverifiedRaft ? 0.28 : 0.36
+                      }
+                      strokeDasharray={
+                        isExcluded || isOptionalUnverifiedRaft ? '1.2 1.2' : undefined
+                      }
                       className={
                         !dropMode && ownerId
                           ? 'pointer-events-auto cursor-pointer transition-opacity'

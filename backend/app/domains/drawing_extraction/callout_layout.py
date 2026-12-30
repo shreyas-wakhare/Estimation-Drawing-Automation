@@ -159,9 +159,18 @@ def nearest_pill_edge_point(
 
 
 def _select_callout_zone_ids(zones: list[PlotZone]) -> set[str]:
-    """When > 8 unique levels exist, select one primary (largest) zone per level group for callouts."""
+    """Select visible callout zones: 1 primary (largest) zone per level on dense multi-zone layouts.
+
+    Preserves per-zone callouts on standard <=8-level sheets with <=16 total zones, while
+    collapsing dense multi-cap pile layouts (e.g., 76 pile caps across 7 levels) or >8-level
+    sheets to one crisp, collision-free callout pill per unique excavation level.
+    """
     unique_level_ids = {z.level_id for z in zones}
-    if len(unique_level_ids) <= COMPACT_LEVEL_THRESHOLD:
+    collapse_to_one_per_level = (
+        len(unique_level_ids) > COMPACT_LEVEL_THRESHOLD
+        or len(zones) > max(len(unique_level_ids) * 2, 16)
+    )
+    if not collapse_to_one_per_level:
         return {z.zone_id for z in zones}
 
     primary_by_level: dict[str, PlotZone] = {}

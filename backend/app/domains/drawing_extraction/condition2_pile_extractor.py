@@ -28,6 +28,7 @@ import ezdxf
 from ezdxf import bbox as ezdxf_bbox
 import numpy as np
 import pymupdf
+from shapely.affinity import scale as shapely_scale
 from shapely.geometry import Point as ShapelyPoint
 
 from app.domains.drawing_extraction.base import (
@@ -39,6 +40,10 @@ from app.domains.drawing_extraction.base import (
     safe_decimal,
 )
 from app.domains.drawing_extraction.callout_layout import compute_collision_free_labels
+from app.domains.drawing_extraction.condition2_cap_polygonizer import (
+    LeaderCue,
+    extract_condition2_dark_continuous_caps,
+)
 from app.domains.drawing_extraction.datum_resolver import apply_datum_offset, resolve_sheet_datum
 from app.domains.drawing_extraction.dwg_converter import (
     convert_dwg_to_working_dxf,
@@ -46,10 +51,7 @@ from app.domains.drawing_extraction.dwg_converter import (
 )
 from app.domains.drawing_extraction.pile_level_parser import PileLayoutStrategy
 from app.domains.drawing_extraction.sheet_layout_isolator import map_point_to_crop_frame
-from app.domains.drawing_extraction.vector_polygonizer import (
-    CandidateCadPolygon,
-    extract_candidate_cad_polygons,
-)
+from app.domains.drawing_extraction.vector_polygonizer import CandidateCadPolygon
 from app.domains.drawing_extraction.zone_detector import (
     PDF_POINT_TO_METERS,
     compute_polygon_area_and_perimeter_m,
@@ -136,6 +138,281 @@ _GLOBAL_PCC_RE = re.compile(
 
 # Exclude rebar / spacing / detail false positives like "P100" or "T32@100"
 _NON_TAG_CONTEXT_RE = re.compile(r"(?:@\d+|T\d{2}|DIA|TYP|SHEET|PLOT|GRID|REV)", re.IGNORECASE)
+
+# Identify spans sitting on a PILE CAP SCHEDULE table row so schedule entries are never mistaken
+# for plan pile-cap callouts (schedule rows feed `schedule_depths` only).
+_SCHEDULE_ROW_MARKER_RE = re.compile(
+    r"(?:T\d{2}@\d+|AS\s+PER\s+PLAN|MAIN\s+BARS|PILE\s+CAP\s+SCHEDULE|PILE\s+TYPE|QUANTITY)",
+    re.IGNORECASE,
+)
+
+# Tight 1-to-1 binding thresholds (in normalized [0..1] cropped viewport units)
+_CAP_BIND_MAX_DIST = 0.036
+_LEADER_TAIL_MAX_DIST = 0.045
+_LEADER_TIP_MAX_DIST = 0.012
+_AMBIGUOUS_DIST_MARGIN = 0.0020
+
+
+def _identify_schedule_row_span_indices(spans: list[RawTextSpan]) -> set[int]:
+    """Return indices of spans located on tabular PILE CAP SCHEDULE rows (excluded from plan tags)."""
+    schedule_y_bands: list[float] = []
+    excluded: set[int] = set()
+    for idx, sp in enumerate(spans):
+        txt = sp.text.strip()
+        if not txt:
+            continue
+        if _SCHEDULE_ROW_MARKER_RE.search(txt) or _SCHEDULE_TABLE_ROW_RE.match(txt):
+            schedule_y_bands.append(sp.center.y)
+            excluded.add(idx)
+
+    if not schedule_y_bands:
+        return excluded
+
+    for idx, sp in enumerate(spans):
+        if idx in excluded:
+            continue
+        if any(abs(sp.center.y - sy) <= 0.0045 for sy in schedule_y_bands):
+            excluded.add(idx)
+    return excluded
+
+
+def _extract_schedule_footprint_areas_m2(
+    content: DrawingDocumentContent,
+    full_sheet_text: str = "",
+    full_sheet_spans: list[RawTextSpan] | None = None,
+) -> dict[str, float]:
+    """Parse optional `(X * Y)` plan footprint area in m² from PILE CAP SCHEDULE rows for tie-breaking."""
+    areas: dict[str, float] = {}
+    spans_to_scan = full_sheet_spans if full_sheet_spans else content.spans
+    row_buckets: list[tuple[float, list[RawTextSpan]]] = []
+    for sp in spans_to_scan:
+        placed = False
+        for row_y, bucket in row_buckets:
+            if abs(sp.center.y - row_y) <= 0.005:
+                bucket.append(sp)
+                placed = True
+                break
+        if not placed:
+            row_buckets.append((sp.center.y, [sp]))
+
+    for _row_y, row_spans in row_buckets:
+        ordered = sorted(row_spans, key=lambda s: s.center.x)
+        if len(ordered) < 4:
+            continue
+        tag_m = _PLAN_PILE_TAG_RE.fullmatch(ordered[0].text.strip())
+        if not tag_m:
+            continue
+        tag = _normalize_pile_tag(tag_m.group("tag"))
+        dims: list[float] = []
+        for cell in ordered[1:4]:
+            txt = cell.text.strip()
+            if "@" in txt or txt.upper().startswith("T") or "AS PER" in txt.upper():
+                break
+            num_m = re.match(r"^(\d{3,5}(?:\.\d{1,2})?)", txt)
+            if num_m:
+                val = float(num_m.group(1))
+                dims.append(val / 1000.0 if val >= 20.0 else val)
+        if len(dims) >= 2 and dims[0] > 0.2 and dims[1] > 0.2:
+            areas[tag] = dims[0] * dims[1]
+    return areas
+
+
+@dataclass
+class _PlanCapInstance:
+    """Single spatial occurrence of a pile-cap callout on the plan with its own local T & TOPC."""
+
+    instance_id: int
+    norm_tag: str
+    anchor: NormalizedPoint
+    top_level_m: Decimal | None
+    top_level_source: str
+    thickness_m: Decimal | None
+    pcc_m: Decimal
+    roadbase_m: Decimal
+    explicit_dmd: bool
+    detection_source: str
+    confidence: ConfidenceLevel
+    raw_text: str
+    is_raft: bool = False
+
+
+@dataclass
+class _InstanceBindingOutcome:
+    """Result of 1-to-1 binding for a single plan instance (matched cap OR explicit diagnostic)."""
+
+    matched_candidate: CandidateCadPolygon | None = None
+    via_leader: bool = False
+    status: str = "UNCLOSED"  # "MATCHED" | "UNCLOSED" | "AMBIGUOUS"
+    detail: str = ""
+
+
+def _bind_plan_instances_to_caps_one_to_one(
+    instances: list[_PlanCapInstance],
+    cap_candidates: list[CandidateCadPolygon],
+    leader_cues: list[LeaderCue],
+    schedule_areas_m2: dict[str, float],
+    viewport_aspect_h_over_w: float = 1.0,
+) -> dict[int, _InstanceBindingOutcome]:
+    """Globally bind plan pile-cap instances 1-to-1 to dark continuous cap polygons in isotropic space.
+
+    Rules:
+    - All distances, leader spans, and ambiguity margins are measured in true physical aspect
+      ratio (`y_iso = y_norm * viewport_aspect_h_over_w`) so tight wide manual crops never bias
+      vertical vs. horizontal cap matching.
+    - Leader-arrow cues connecting a tag cluster to an unassigned cap get highest priority.
+    - Strict ambiguity guard: if two distinct unassigned caps are nearly equidistant
+      (`|d2 - d1| <= 0.0020` isotropic) with no leader cue and no schedule-area tie-breaker,
+      refuse to silently guess and mark the instance `AMBIGUOUS` for engineer review.
+    - Any instance with no dark continuous cap within tight isotropic margin is marked `UNCLOSED`
+      (never fabricated or silently snapped to a dotted/grid/far-away polygon).
+    """
+    outcomes: dict[int, _InstanceBindingOutcome] = {
+        inst.instance_id: _InstanceBindingOutcome(status="UNCLOSED", detail="No closed dark cap nearby")
+        for inst in instances
+    }
+    if not instances or not cap_candidates:
+        return outcomes
+
+    aspect_y = max(float(viewport_aspect_h_over_w), 0.1)
+    caps_iso = [
+        shapely_scale(cand.shapely_poly, xfact=1.0, yfact=aspect_y, origin=(0.0, 0.0))
+        for cand in cap_candidates
+    ]
+
+    leader_pairs: list[tuple[float, int, int]] = []
+    proximity_by_inst: dict[int, list[tuple[float, int]]] = {}
+
+    for inst in instances:
+        pt_iso = ShapelyPoint(inst.anchor.x, inst.anchor.y * aspect_y)
+        # 1. Leader-cue check in isotropic units
+        for cue in leader_cues:
+            d_tail = math.hypot(cue.tail.x - inst.anchor.x, (cue.tail.y - inst.anchor.y) * aspect_y)
+            d_tip = math.hypot(cue.tip.x - inst.anchor.x, (cue.tip.y - inst.anchor.y) * aspect_y)
+            if d_tail <= _LEADER_TAIL_MAX_DIST:
+                target_pt_iso = ShapelyPoint(cue.tip.x, cue.tip.y * aspect_y)
+                anchor_dist = d_tail
+            elif d_tip <= _LEADER_TAIL_MAX_DIST:
+                target_pt_iso = ShapelyPoint(cue.tail.x, cue.tail.y * aspect_y)
+                anchor_dist = d_tip
+            else:
+                continue
+            for ci, cap_iso in enumerate(caps_iso):
+                if cap_iso.distance(target_pt_iso) <= _LEADER_TIP_MAX_DIST:
+                    leader_pairs.append((anchor_dist, inst.instance_id, ci))
+
+        # 2. Scale- & crop-invariant isotropic point-to-boundary proximity
+        nearby: list[tuple[float, int]] = []
+        for ci, cap_iso in enumerate(caps_iso):
+            d = float(cap_iso.distance(pt_iso))
+            effective_max_d = max(
+                _CAP_BIND_MAX_DIST,
+                min(0.075, math.sqrt(max(float(cap_iso.area), 1e-6)) * 0.45),
+            )
+            if d <= effective_max_d:
+                nearby.append((d, ci))
+        nearby.sort(key=lambda item: (item[0], cap_candidates[item[1]].normalized_area))
+        proximity_by_inst[inst.instance_id] = nearby
+
+    used_insts: set[int] = set()
+    used_caps: set[int] = set()
+
+    # Pass 1: Bind explicit leader-pointed pairs first (1-to-1)
+    leader_pairs.sort(key=lambda item: item[0])
+    for _dist, inst_id, ci in leader_pairs:
+        if inst_id in used_insts or ci in used_caps:
+            continue
+        used_insts.add(inst_id)
+        used_caps.add(ci)
+        outcomes[inst_id] = _InstanceBindingOutcome(
+            matched_candidate=cap_candidates[ci],
+            via_leader=True,
+            status="MATCHED",
+            detail="Matched via CAD leader cue",
+        )
+
+    # Estimate median area scale (norm_area / m²) from unambiguous nearest pairs for area tie-breaking
+    scale_samples: list[float] = []
+    for inst in instances:
+        sched_a = schedule_areas_m2.get(inst.norm_tag)
+        if not sched_a or sched_a <= 0.0:
+            continue
+        near = proximity_by_inst.get(inst.instance_id, [])
+        if near and near[0][0] <= 0.015:
+            scale_samples.append(cap_candidates[near[0][1]].normalized_area / sched_a)
+    median_norm_per_m2: float | None = (
+        sorted(scale_samples)[len(scale_samples) // 2] if len(scale_samples) >= 3 else None
+    )
+
+    def _area_mismatch_penalty(inst: _PlanCapInstance, ci: int) -> float:
+        if median_norm_per_m2 is None:
+            return 0.0
+        sched_a = schedule_areas_m2.get(inst.norm_tag)
+        if not sched_a or sched_a <= 0.0:
+            return 0.0
+        expected_norm = sched_a * median_norm_per_m2
+        actual_norm = cap_candidates[ci].normalized_area
+        ratio = max(actual_norm / max(expected_norm, 1e-9), expected_norm / max(actual_norm, 1e-9))
+        return 0.0 if ratio <= 2.2 else min((ratio - 2.2) * 0.005, 0.020)
+
+    # Pass 2: Global greedy 1-to-1 binding by (distance + area_mismatch_penalty) with ambiguity check
+    inst_by_id = {inst.instance_id: inst for inst in instances}
+    scored_edges: list[tuple[float, float, int, int]] = []
+    for inst in instances:
+        if inst.instance_id in used_insts:
+            continue
+        for d, ci in proximity_by_inst.get(inst.instance_id, []):
+            if ci in used_caps:
+                continue
+            score = d + _area_mismatch_penalty(inst, ci)
+            scored_edges.append((score, d, inst.instance_id, ci))
+    scored_edges.sort(key=lambda item: (item[0], item[1]))
+
+    ambiguous_insts: set[int] = set()
+    for score, d, inst_id, ci in scored_edges:
+        if inst_id in used_insts or inst_id in ambiguous_insts or ci in used_caps:
+            continue
+        inst = inst_by_id[inst_id]
+        # Ambiguity check: look for a second still-free cap nearly tied on score & distance
+        if d > 0.002:
+            runner_up = None
+            for d2, ci2 in proximity_by_inst.get(inst_id, []):
+                if ci2 == ci or ci2 in used_caps:
+                    continue
+                s2 = d2 + _area_mismatch_penalty(inst, ci2)
+                if abs(s2 - score) <= _AMBIGUOUS_DIST_MARGIN and abs(d2 - d) <= _AMBIGUOUS_DIST_MARGIN:
+                    a1 = cap_candidates[ci].normalized_area
+                    a2 = cap_candidates[ci2].normalized_area
+                    # Must be two genuinely DISTINCT non-overlapping caps (never duplicate/overlapping shells)
+                    inter_c = caps_iso[ci].intersection(caps_iso[ci2]).area
+                    min_c = max(min(caps_iso[ci].area, caps_iso[ci2].area), 1e-12)
+                    if (inter_c / min_c) >= 0.35:
+                        continue
+                    # Tied in both distance and size -> genuinely ambiguous, do NOT silently guess
+                    if max(a1 / max(a2, 1e-9), a2 / max(a1, 1e-9)) <= 1.6:
+                        runner_up = ci2
+                        break
+            if runner_up is not None:
+                ambiguous_insts.add(inst_id)
+                outcomes[inst_id] = _InstanceBindingOutcome(
+                    matched_candidate=None,
+                    status="AMBIGUOUS",
+                    detail=(
+                        f"Equidistant between {cap_candidates[ci].poly_id} and "
+                        f"{cap_candidates[runner_up].poly_id} (d={d:.4f}); verify in Stage 4."
+                    ),
+                )
+                continue
+
+        used_insts.add(inst_id)
+        used_caps.add(ci)
+        outcomes[inst_id] = _InstanceBindingOutcome(
+            matched_candidate=cap_candidates[ci],
+            via_leader=False,
+            status="MATCHED",
+            detail=f"Bound 1-to-1 to {cap_candidates[ci].poly_id} (d={d:.4f})",
+        )
+
+    return outcomes
 
 
 def _classify_topc_kind(raw_kind: str) -> str:
@@ -784,52 +1061,29 @@ def run_condition2_pile_extraction(
         plot_area_sqm=site_parameters.plot_area_sqm if site_parameters else None,
     )
 
-    # 5. Collect all detected Pile/Cap/Raft records (preserving per-tag parameters & spatial anchors)
-    # Record structure keyed by normalized pile tag
-    @dataclass
-    class _DetectedPileGroup:
-        tag: str
-        top_level_m: Decimal | None = None
-        top_level_source: str = ""  # "TOPC" / "TOF" / "TOC" / "TOP" (Priority 1) vs "PCOL" (Priority 2 fallback)
-        thickness_m: Decimal | None = None
-        pcc_m: Decimal = default_pcc
-        roadbase_m: Decimal = default_roadbase
-        explicit_dmd: bool = False
-        anchors: list[NormalizedPoint] = field(default_factory=list)
-        detection_source: str = default_source
-        confidence: ConfidenceLevel = ConfidenceLevel.MEDIUM
-        raw_text: str = ""
+    # 5. Collect per-instance Plan Pile-Cap & Optional-Raft callouts (preserving per-instance TOPC & T)
+    schedule_areas_m2 = _extract_schedule_footprint_areas_m2(
+        content,
+        full_sheet_text=full_sheet_text,
+        full_sheet_spans=full_sheet_spans,
+    )
+    schedule_row_span_idxs = _identify_schedule_row_span_indices(working_spans)
 
-    groups: dict[str, _DetectedPileGroup] = {}
-
-    # 5a. Seed from PileLayoutStrategy inline callouts (e.g. `P1 COL -2.00`, `PC1 | COL: -1.20 | Cap: 1.50`)
+    # 5a. Build strategy seed map from PileLayoutStrategy inline callouts (e.g., `PC1 | COL: -2.00 | Cap: 1.50m`)
     #     Marked as `PCOL` fallback so explicit plan `TOPC` callouts always take precedence in Step 5b.
+    strategy_seeds: dict[str, ExtractedCallout] = {}
     for callout in strategy_out.callouts:
         norm_tag = _normalize_pile_tag(callout.source_tag)
-        grp = groups.get(norm_tag)
-        if grp is None:
-            grp = _DetectedPileGroup(
-                tag=norm_tag,
-                top_level_m=callout.pile_cutoff_level_dmd,
-                top_level_source="PCOL" if callout.pile_cutoff_level_dmd is not None else "",
-                thickness_m=callout.pile_cap_depth_m,
-                pcc_m=quantize_m(callout.pcc_thickness_m),
-                roadbase_m=default_roadbase,
-                explicit_dmd=callout.explicit_dmd,
-                detection_source=default_source,
-                confidence=callout.confidence,
-                raw_text=callout.raw_text or callout.source_tag,
-            )
-            groups[norm_tag] = grp
-        if callout.anchor is not None:
-            grp.anchors.append(callout.anchor)
+        strategy_seeds.setdefault(norm_tag, callout)
 
     # 5b. Separate Priority-1 TOPC/TOF/TOC spans, Priority-2 PCOL/COL fallback spans, and local `T = <mm>` spans
     topc_spans: list[tuple[NormalizedPoint, Decimal, bool, str, str]] = []
     pcol_spans: list[tuple[NormalizedPoint, Decimal, bool, str]] = []
     local_thk_spans: list[tuple[NormalizedPoint, Decimal]] = []
 
-    for sp in working_spans:
+    for sp_idx, sp in enumerate(working_spans):
+        if sp_idx in schedule_row_span_idxs:
+            continue
         sp_txt = sp.text.strip()
         if not sp_txt:
             continue
@@ -854,13 +1108,36 @@ def run_condition2_pile_extraction(
             if thk_val is not None and Decimal("0.20") <= thk_val <= Decimal("10.00"):
                 local_thk_spans.append((sp.center, thk_val))
 
+    # Pre-scan all plan PC* tag coordinates so elevation/thickness ownership never steals from a closer sibling tag
+    all_plan_tag_anchors: list[NormalizedPoint] = []
+    for sp_idx, sp in enumerate(working_spans):
+        if sp_idx in schedule_row_span_idxs:
+            continue
+        txt_scan = sp.text.strip()
+        if not txt_scan or len(txt_scan) > 64 or _NON_TAG_CONTEXT_RE.search(txt_scan):
+            continue
+        if _RAFT_THK_RE.search(txt_scan) or "|" in txt_scan or re.search(r"cap\s*depth", txt_scan, re.IGNORECASE):
+            continue
+        if _PLAN_PILE_TAG_RE.search(txt_scan):
+            all_plan_tag_anchors.append(sp.center)
+
+    def _is_owned_by_anchor(span_pt: NormalizedPoint, anchor: NormalizedPoint, d_self: float) -> bool:
+        """Return True if no OTHER plan pile tag is significantly closer to `span_pt` than `anchor`."""
+        for other in all_plan_tag_anchors:
+            if math.hypot(other.x - anchor.x, other.y - anchor.y) <= 0.005:
+                continue
+            d_other = math.hypot(span_pt.x - other.x, span_pt.y - other.y)
+            if d_other + 0.004 < d_self:
+                return False
+        return True
+
     def _resolve_best_elevation_near(
         anchor: NormalizedPoint,
         same_span_text: str,
         max_radius: float,
+        enforce_nearest_tag_ownership: bool = False,
     ) -> tuple[Decimal, bool, str] | None:
         """Resolve `(value_m, explicit_dmd, source_kind)` strictly preferring TOPC/TOF/TOC over PCOL/COL."""
-        # 1a. Priority 1 inside the same text span (e.g. "PC1 TOPC= +3.950 DMD PCOL= +2.150 DMD")
         inline_topc = _TOPC_LEVEL_RE.search(same_span_text)
         if inline_topc:
             v = safe_decimal(inline_topc.group("val"))
@@ -871,154 +1148,196 @@ def run_condition2_pile_extraction(
                     _classify_topc_kind(inline_topc.group("kind")),
                 )
 
-        # 1b. Priority 1 nearest spatial TOPC/TOF/TOC span within cluster radius
         nearest_topc: tuple[float, Decimal, bool, str] | None = None
         for t_pt, t_val, t_dmd, t_kind, _t_txt in topc_spans:
             d = math.hypot(t_pt.x - anchor.x, t_pt.y - anchor.y)
-            if d <= max_radius and (nearest_topc is None or d < nearest_topc[0]):
-                nearest_topc = (d, t_val, t_dmd, t_kind)
+            if d <= max_radius:
+                if enforce_nearest_tag_ownership and not _is_owned_by_anchor(t_pt, anchor, d):
+                    continue
+                if nearest_topc is None or d < nearest_topc[0]:
+                    nearest_topc = (d, t_val, t_dmd, t_kind)
         if nearest_topc is not None:
             return (nearest_topc[1], nearest_topc[2], nearest_topc[3])
 
-        # 2a. Priority 2 fallback inside same text span (PCOL / COL only when no TOPC exists)
         inline_pcol = _PCOL_LEVEL_RE.search(same_span_text)
         if inline_pcol:
             v = safe_decimal(inline_pcol.group("val"))
             if v is not None and Decimal("-40.00") <= v <= Decimal("30.00"):
                 return (quantize_m(v), bool(inline_pcol.group("dmd")), "PCOL")
 
-        # 2b. Priority 2 fallback nearest spatial PCOL/COL span within cluster radius
         nearest_pcol: tuple[float, Decimal, bool] | None = None
         for p_pt, p_val, p_dmd, _p_txt in pcol_spans:
             d = math.hypot(p_pt.x - anchor.x, p_pt.y - anchor.y)
-            if d <= max_radius and (nearest_pcol is None or d < nearest_pcol[0]):
-                nearest_pcol = (d, p_val, p_dmd)
+            if d <= max_radius:
+                if enforce_nearest_tag_ownership and not _is_owned_by_anchor(p_pt, anchor, d):
+                    continue
+                if nearest_pcol is None or d < nearest_pcol[0]:
+                    nearest_pcol = (d, p_val, p_dmd)
         if nearest_pcol is not None:
             return (nearest_pcol[1], nearest_pcol[2], "PCOL")
 
         return None
 
-    def _apply_resolved_elevation(
-        grp: _DetectedPileGroup,
-        resolved: tuple[Decimal, bool, str] | None,
-    ) -> None:
-        if resolved is None:
-            return
-        val, is_dmd, src_kind = resolved
-        if src_kind != "PCOL":
-            # Priority 1 (TOPC/TOF/TOC): set if unset OR strictly override any PCOL fallback
-            if grp.top_level_m is None or grp.top_level_source == "PCOL":
-                grp.top_level_m = val
-                grp.explicit_dmd = is_dmd
-                grp.top_level_source = src_kind
-        else:
-            # Priority 2 (PCOL fallback): NEVER overwrite an explicit TOPC/TOF/TOC
-            if grp.top_level_m is None:
-                grp.top_level_m = val
-                grp.explicit_dmd = is_dmd
-                grp.top_level_source = "PCOL"
+    cap_instances: list[_PlanCapInstance] = []
+    raft_instances: list[_PlanCapInstance] = []
+    next_inst_id = 1
+    seen_plan_norm_tags: set[str] = set()
 
-    found_plan_pile_tags = False
-    for sp in working_spans:
+    for sp_idx, sp in enumerate(working_spans):
+        if sp_idx in schedule_row_span_idxs:
+            continue
         txt = sp.text.strip()
         if not txt or len(txt) > 64:
             continue
 
-        # Check Raft callouts (e.g., "400mm THK. RAFT" / "800mm THK. RAFT")
+        # Optional Raft callouts (quarantined separately from pile caps so rafts stay optional/uncolored)
         raft_m = _RAFT_THK_RE.search(txt)
         if raft_m:
             thk_val = parse_thickness_to_meters(raft_m.group("thk"), raft_m.group("unit") or "mm")
             if thk_val is not None:
                 raft_tag = f"RAFT {int(thk_val * Decimal('1000'))}MM"
-                grp = groups.setdefault(
-                    raft_tag,
-                    _DetectedPileGroup(
-                        tag=raft_tag,
+                resolved = _resolve_best_elevation_near(sp.center, txt, max_radius=0.08)
+                raft_instances.append(
+                    _PlanCapInstance(
+                        instance_id=next_inst_id,
+                        norm_tag=raft_tag,
+                        anchor=sp.center,
+                        top_level_m=resolved[0] if resolved else None,
+                        top_level_source=resolved[2] if resolved else "",
                         thickness_m=thk_val,
                         pcc_m=default_pcc,
                         roadbase_m=default_roadbase,
+                        explicit_dmd=resolved[1] if resolved else False,
                         detection_source=default_source,
                         confidence=ConfidenceLevel.HIGH,
                         raw_text=txt,
-                    ),
+                        is_raft=True,
+                    )
                 )
-                grp.anchors.append(sp.center)
-                _apply_resolved_elevation(
-                    grp,
-                    _resolve_best_elevation_near(sp.center, txt, max_radius=0.08),
-                )
+                next_inst_id += 1
             continue
 
-        # Check Pile Cap plan tags (ignore rebar/title noise)
         if _NON_TAG_CONTEXT_RE.search(txt):
             continue
+        # Skip inline schedule/note sentences (e.g. `PC1 | COL: -2.00 | Cap Depth: 1.50m`) when a
+        # dedicated plan tag exists; strategy_seeds already captured their values.
+        is_inline_schedule_spec = bool(
+            "|" in txt or re.search(r"cap\s*depth", txt, re.IGNORECASE)
+        )
+        if is_inline_schedule_spec:
+            continue
+
         for tag_m in _PLAN_PILE_TAG_RE.finditer(txt):
             norm_tag = _normalize_pile_tag(tag_m.group("tag"))
-            # Avoid picking up generic page markers like P006 unless schedule lists it
             if norm_tag.startswith("P") and not norm_tag.startswith("PC"):
                 num_part = re.sub(r"\D", "", norm_tag)
                 if num_part and int(num_part) > 99 and norm_tag not in schedule_depths:
                     continue
-            found_plan_pile_tags = True
-            grp = groups.get(norm_tag)
-            if grp is None:
-                sched_thk = schedule_depths.get(norm_tag) or (
+
+            # Deduplicate identical overlapping tag detections within 1.0% distance
+            if any(
+                ex.norm_tag == norm_tag
+                and math.hypot(ex.anchor.x - sp.center.x, ex.anchor.y - sp.center.y) <= 0.010
+                for ex in cap_instances
+            ):
+                continue
+
+            # Resolve THIS instance's own local `T = <mm>` -> schedule depth -> strategy seed -> site default
+            nearest_thk: tuple[float, Decimal] | None = None
+            for thk_pt, thk_val in local_thk_spans:
+                d = math.hypot(thk_pt.x - sp.center.x, thk_pt.y - sp.center.y)
+                if d <= 0.055 and _is_owned_by_anchor(thk_pt, sp.center, d):
+                    if nearest_thk is None or d < nearest_thk[0]:
+                        nearest_thk = (d, thk_val)
+
+            seed = strategy_seeds.get(norm_tag)
+            inst_thk: Decimal | None = (
+                nearest_thk[1]
+                if nearest_thk is not None
+                else schedule_depths.get(norm_tag)
+                or (seed.pile_cap_depth_m if seed is not None else None)
+                or (
                     quantize_m(site_parameters.default_pile_cap_depth_m)
                     if site_parameters and site_parameters.default_pile_cap_depth_m is not None
                     else None
                 )
-                grp = _DetectedPileGroup(
-                    tag=norm_tag,
-                    thickness_m=sched_thk,
-                    pcc_m=default_pcc,
+            )
+
+            # Resolve THIS instance's own Priority-1 TOPC/TOF/TOC (or Priority-2 PCOL fallback):
+            # Nearest-tag ownership guarantees dense 76-cap sheets never steal a neighbor's TOPC
+            # while zoomed-in 2-6 cap layouts with wider text spacing (up to 0.078) still resolve cleanly!
+            resolved_elev = _resolve_best_elevation_near(
+                sp.center,
+                txt,
+                max_radius=0.078,
+                enforce_nearest_tag_ownership=True,
+            )
+            if resolved_elev is not None:
+                inst_top, inst_dmd, inst_src = resolved_elev
+            elif seed is not None and seed.pile_cutoff_level_dmd is not None:
+                inst_top = seed.pile_cutoff_level_dmd
+                inst_dmd = seed.explicit_dmd
+                inst_src = "PCOL"
+            else:
+                inst_top, inst_dmd, inst_src = None, False, ""
+
+            inst_pcc = quantize_m(seed.pcc_thickness_m) if seed is not None else default_pcc
+            seen_plan_norm_tags.add(norm_tag)
+            cap_instances.append(
+                _PlanCapInstance(
+                    instance_id=next_inst_id,
+                    norm_tag=norm_tag,
+                    anchor=sp.center,
+                    top_level_m=inst_top,
+                    top_level_source=inst_src,
+                    thickness_m=inst_thk,
+                    pcc_m=inst_pcc,
                     roadbase_m=default_roadbase,
+                    explicit_dmd=inst_dmd,
                     detection_source=default_source,
-                    confidence=ConfidenceLevel.HIGH if sched_thk is not None else ConfidenceLevel.MEDIUM,
+                    confidence=ConfidenceLevel.HIGH if inst_thk is not None else ConfidenceLevel.MEDIUM,
                     raw_text=txt,
+                    is_raft=False,
                 )
-                groups[norm_tag] = grp
-            elif grp.thickness_m is None and norm_tag in schedule_depths:
-                grp.thickness_m = schedule_depths[norm_tag]
-
-            # Prefer explicit local `T = <mm>` printed right beside the plan pile tag; fall back to schedule depth
-            nearest_thk: tuple[float, Decimal] | None = None
-            for thk_pt, thk_val in local_thk_spans:
-                d = math.hypot(thk_pt.x - sp.center.x, thk_pt.y - sp.center.y)
-                if d <= 0.035 and (nearest_thk is None or d < nearest_thk[0]):
-                    nearest_thk = (d, thk_val)
-            if nearest_thk is not None:
-                grp.thickness_m = nearest_thk[1]
-
-            # Record unique plan anchor (deduplicate within 1.5%)
-            if not any(math.hypot(sp.center.x - a.x, sp.center.y - a.y) <= 0.015 for a in grp.anchors):
-                grp.anchors.append(sp.center)
-
-            # Resolve elevation for this pile cap: strictly prefer TOPC over PCOL/COL
-            _apply_resolved_elevation(
-                grp,
-                _resolve_best_elevation_near(sp.center, txt, max_radius=0.065),
             )
+            next_inst_id += 1
 
-    # Drop generic General Notes fallback row when specific plan pile caps were extracted
-    if found_plan_pile_tags and "GENERAL PILE CAP" in groups and len(groups) > 1:
-        del groups["GENERAL PILE CAP"]
-
-    # 5c. Include any schedule-only pile types not seen in cropped plan text
+    # 5c. Add any unplaced strategy-seeded or schedule-only pile types not seen in cropped plan text
+    fallback_tags: list[tuple[str, Decimal | None, str, Decimal | None, Decimal, bool, NormalizedPoint | None, str]] = []
+    for s_tag, callout in strategy_seeds.items():
+        if s_tag in seen_plan_norm_tags:
+            continue
+        if cap_instances and s_tag == "GENERAL PILE CAP":
+            continue
+        fallback_tags.append(
+            (
+                s_tag,
+                callout.pile_cutoff_level_dmd,
+                "PCOL" if callout.pile_cutoff_level_dmd is not None else "",
+                callout.pile_cap_depth_m or schedule_depths.get(s_tag),
+                quantize_m(callout.pcc_thickness_m),
+                callout.explicit_dmd,
+                callout.anchor,
+                callout.raw_text or s_tag,
+            )
+        )
     for sched_tag, sched_thk in schedule_depths.items():
-        if sched_tag not in groups:
-            groups[sched_tag] = _DetectedPileGroup(
-                tag=sched_tag,
-                thickness_m=sched_thk,
-                pcc_m=default_pcc,
-                roadbase_m=default_roadbase,
-                detection_source=default_source,
-                confidence=ConfidenceLevel.MEDIUM,
-                raw_text=f"{sched_tag} (Schedule Depth {sched_thk:.2f}m)",
+        if sched_tag in seen_plan_norm_tags or any(ft[0] == sched_tag for ft in fallback_tags):
+            continue
+        fallback_tags.append(
+            (
+                sched_tag,
+                None,
+                "",
+                sched_thk,
+                default_pcc,
+                False,
+                None,
+                f"{sched_tag} (Schedule Depth {sched_thk:.2f}m)",
             )
+        )
 
-    # 6. Extract closed structural polygons via universal vector/raster polygonizer
-    #    Skip raster contour fallback on pure text-only PDFs (0 vector paths & 0 embedded images)
-    #    so blank/empty sketches never fabricate polygons around text glyphs.
+    # 6. Extract strictly dark-continuous closed pile-cap polygons (isolated from Condition 1!)
     text_only_pdf = _is_text_only_pdf_without_geometry(primary_drawing_path)
     plot_bgr = (
         None
@@ -1029,22 +1348,17 @@ def run_condition2_pile_extraction(
             else None
         )
     )
-    all_anchors = [
-        (a.x, a.y)
-        for grp in groups.values()
-        for a in grp.anchors
-    ]
-    poly_result = extract_candidate_cad_polygons(
+    cap_poly_res = extract_condition2_dark_continuous_caps(
         primary_drawing_path=primary_drawing_path,
         plot_bgr=plot_bgr,
+        working_spans=working_spans,
         crop_box=crop_box,
-        anchor_points=all_anchors if all_anchors else None,
+        text_only_pdf=text_only_pdf,
+        plan_cap_anchors=[inst.anchor for inst in cap_instances],
     )
-    candidates = [
-        c
-        for c in poly_result.candidates
-        if 0.0005 <= c.normalized_area <= 0.65
-    ]
+    cap_candidates = cap_poly_res.cap_candidates
+    raft_candidates = cap_poly_res.raft_candidates
+    all_struct_candidates = cap_candidates + raft_candidates
 
     page_w_m, page_h_m = _estimate_page_dimensions_m(
         primary_drawing_path=primary_drawing_path,
@@ -1052,25 +1366,207 @@ def run_condition2_pile_extraction(
         plot_height_px=plot_height_px,
         drawing_scale=content.drawing_scale,
         target_plot_area_sqm=pile_defaults.plot_area_sqm,
-        candidates=candidates,
+        candidates=all_struct_candidates,
     )
 
-    # 7. Detect individual pile circles (DXF CIRCLE / PDF curves)
+    # 6b. Bind plan pile-cap instances 1-to-1 to dark continuous cap polygons in isotropic space
+    cap_bindings = _bind_plan_instances_to_caps_one_to_one(
+        instances=cap_instances,
+        cap_candidates=cap_candidates,
+        leader_cues=cap_poly_res.leader_cues,
+        schedule_areas_m2=schedule_areas_m2,
+        viewport_aspect_h_over_w=cap_poly_res.viewport_aspect_h_over_w,
+    )
+
+    # Bind optional Raft instances ONLY against quarantined raft_candidates (never pile-cap candidates)
+    raft_bindings: dict[int, _InstanceBindingOutcome] = {}
+    used_raft_ids: set[str] = set()
+    for r_inst in raft_instances:
+        rpt = ShapelyPoint(r_inst.anchor.x, r_inst.anchor.y)
+        matched_raft: CandidateCadPolygon | None = None
+        enclosing = [
+            rc for rc in raft_candidates
+            if rc.poly_id not in used_raft_ids and rc.shapely_poly.buffer(0.002).contains(rpt)
+        ]
+        if enclosing:
+            enclosing.sort(key=lambda c: c.normalized_area)
+            matched_raft = enclosing[0]
+        else:
+            near_rafts = sorted(
+                (
+                    (float(rc.shapely_poly.distance(rpt)), rc)
+                    for rc in raft_candidates
+                    if rc.poly_id not in used_raft_ids
+                ),
+                key=lambda item: item[0],
+            )
+            if near_rafts and near_rafts[0][0] <= 0.055:
+                matched_raft = near_rafts[0][1]
+        if matched_raft is not None:
+            used_raft_ids.add(matched_raft.poly_id)
+            raft_bindings[r_inst.instance_id] = _InstanceBindingOutcome(
+                matched_candidate=matched_raft,
+                status="MATCHED",
+                detail=f"Optional Raft face {matched_raft.poly_id}",
+            )
+        else:
+            raft_bindings[r_inst.instance_id] = _InstanceBindingOutcome(
+                matched_candidate=None,
+                status="UNCLOSED",
+                detail="Optional Raft outline not closed",
+            )
+
+    # 7. Group plan instances by `(norm_tag, top_level_m, thickness_m, explicit_dmd)` so identical
+    #    pile types with different TOPC levels (e.g., PC2 @ +3.15 vs PC2 @ +3.95) remain distinct rows!
+    @dataclass
+    class _GroupedPileEntry:
+        display_tag: str
+        base_tag: str
+        top_level_m: Decimal | None
+        top_level_source: str
+        thickness_m: Decimal | None
+        pcc_m: Decimal
+        roadbase_m: Decimal
+        explicit_dmd: bool
+        detection_source: str
+        confidence: ConfidenceLevel
+        raw_text: str
+        is_raft: bool = False
+        instances: list[_PlanCapInstance] = field(default_factory=list)
+        fallback_anchor: NormalizedPoint | None = None
+
+    # Count distinct (top_level_m, thickness_m) variants per base norm_tag for clean disambiguation
+    variants_per_cap_tag: dict[str, set[tuple[Decimal | None, Decimal | None]]] = {}
+    for inst in cap_instances:
+        variants_per_cap_tag.setdefault(inst.norm_tag, set()).add(
+            (inst.top_level_m, inst.thickness_m)
+        )
+
+    variants_per_raft_tag: dict[str, set[tuple[Decimal | None, Decimal | None]]] = {}
+    for r_inst in raft_instances:
+        variants_per_raft_tag.setdefault(r_inst.norm_tag, set()).add(
+            (r_inst.top_level_m, r_inst.thickness_m)
+        )
+
+    def _format_disambiguated_tag(
+        base_tag: str,
+        top_val: Decimal | None,
+        top_src: str,
+        thk_val: Decimal | None,
+        variant_set: set[tuple[Decimal | None, Decimal | None]],
+    ) -> str:
+        if len(variant_set) <= 1:
+            return base_tag
+        distinct_tops = {v[0] for v in variant_set}
+        if len(distinct_tops) > 1 and top_val is not None:
+            lbl = top_src if top_src in {"TOPC", "TOF", "TOC", "PCOL"} else "TOPC"
+            return f"{base_tag} ({lbl} {top_val:+.2f})"
+        if thk_val is not None:
+            return f"{base_tag} (T={thk_val:.2f}m)"
+        return base_tag
+
+    grouped_map: dict[tuple[bool, str, Decimal | None, Decimal | None, bool], _GroupedPileEntry] = {}
+
+    for inst in cap_instances:
+        gkey = (False, inst.norm_tag, inst.top_level_m, inst.thickness_m, inst.explicit_dmd)
+        entry = grouped_map.get(gkey)
+        if entry is None:
+            disp_tag = _format_disambiguated_tag(
+                inst.norm_tag,
+                inst.top_level_m,
+                inst.top_level_source,
+                inst.thickness_m,
+                variants_per_cap_tag.get(inst.norm_tag, set()),
+            )
+            entry = _GroupedPileEntry(
+                display_tag=disp_tag,
+                base_tag=inst.norm_tag,
+                top_level_m=inst.top_level_m,
+                top_level_source=inst.top_level_source,
+                thickness_m=inst.thickness_m,
+                pcc_m=inst.pcc_m,
+                roadbase_m=inst.roadbase_m,
+                explicit_dmd=inst.explicit_dmd,
+                detection_source=inst.detection_source,
+                confidence=inst.confidence,
+                raw_text=inst.raw_text,
+                is_raft=False,
+            )
+            grouped_map[gkey] = entry
+        entry.instances.append(inst)
+
+    for r_inst in raft_instances:
+        gkey = (True, r_inst.norm_tag, r_inst.top_level_m, r_inst.thickness_m, r_inst.explicit_dmd)
+        entry = grouped_map.get(gkey)
+        if entry is None:
+            disp_tag = _format_disambiguated_tag(
+                r_inst.norm_tag,
+                r_inst.top_level_m,
+                r_inst.top_level_source,
+                r_inst.thickness_m,
+                variants_per_raft_tag.get(r_inst.norm_tag, set()),
+            )
+            entry = _GroupedPileEntry(
+                display_tag=disp_tag,
+                base_tag=r_inst.norm_tag,
+                top_level_m=r_inst.top_level_m,
+                top_level_source=r_inst.top_level_source,
+                thickness_m=r_inst.thickness_m,
+                pcc_m=r_inst.pcc_m,
+                roadbase_m=r_inst.roadbase_m,
+                explicit_dmd=r_inst.explicit_dmd,
+                detection_source=r_inst.detection_source,
+                confidence=r_inst.confidence,
+                raw_text=r_inst.raw_text,
+                is_raft=True,
+            )
+            grouped_map[gkey] = entry
+        entry.instances.append(r_inst)
+
+    for f_tag, f_top, f_src, f_thk, f_pcc, f_dmd, f_anchor, f_raw in fallback_tags:
+        gkey = (False, f_tag, f_top, f_thk, f_dmd)
+        if gkey not in grouped_map:
+            grouped_map[gkey] = _GroupedPileEntry(
+                display_tag=f_tag,
+                base_tag=f_tag,
+                top_level_m=f_top,
+                top_level_source=f_src,
+                thickness_m=f_thk,
+                pcc_m=f_pcc,
+                roadbase_m=default_roadbase,
+                explicit_dmd=f_dmd,
+                detection_source=default_source,
+                confidence=ConfidenceLevel.MEDIUM,
+                raw_text=f_raw,
+                is_raft=False,
+                fallback_anchor=f_anchor,
+            )
+
+    # 8. Detect individual pile circles (DXF CIRCLE / PDF curves)
     individual_pile_centers = _extract_individual_pile_circles(primary_drawing_path, crop_box)
 
-    # 8. Build PileCapItem[], PlotZone[], and LevelPin[] with deterministic colors & Decimal math
+    # 9. Build PileCapItem[], PlotZone[], and LevelPin[] with exact Decimal math & honest diagnostics
     raw_pile_items: list[PileCapItem] = []
     zones: list[PlotZone] = []
     pins: list[LevelPin] = []
-    used_poly_ids: set[str] = set()
     used_colors: set[str] = set()
+    unclosed_diag_tags: list[str] = []
+    ambiguous_diag_tags: list[str] = []
+    raft_pile_ids: set[str] = set()
 
-    # Sort groups deterministically so color assignment is stable
-    ordered_groups = sorted(groups.values(), key=lambda g: _natural_tag_sort_key(g.tag))
+    ordered_groups = sorted(
+        grouped_map.values(),
+        key=lambda g: (1 if g.is_raft else 0, _natural_tag_sort_key(g.display_tag)),
+    )
+
     for idx, grp in enumerate(ordered_groups):
         pile_id = f"PILE-{idx + 1:02d}"
-        color_hex = assign_level_color(idx, used_colors)
-        used_colors.add(color_hex.upper())
+        if grp.is_raft:
+            raft_pile_ids.add(pile_id)
+            color_hex = "#64748B"  # Neutral slate for optional unverified Raft rows
+        else:
+            color_hex = assign_level_color(idx, used_colors)
+            used_colors.add(color_hex.upper())
 
         raw_exc, dmd_exc, audit = compute_condition2_excavation_level(
             top_level_m=grp.top_level_m,
@@ -1079,7 +1575,7 @@ def run_condition2_pile_extraction(
             roadbase_thickness_m=grp.roadbase_m,
             datum_offset_m=datum_offset,
             explicit_dmd=grp.explicit_dmd,
-            tag_label=grp.tag,
+            tag_label=grp.display_tag,
             top_level_source=grp.top_level_source,
         )
         drawdown = (
@@ -1088,14 +1584,18 @@ def run_condition2_pile_extraction(
             else Decimal("0.00")
         )
 
-        # Match each plan anchor to its enclosing / tightly adjacent closed polygon
         linked_zone_ids: list[str] = []
         linked_pin_ids: list[str] = []
-        for anchor in grp.anchors:
-            matched_cand = _match_anchor_to_candidate(anchor, candidates, used_poly_ids)
+        unclosed_cnt = 0
+        ambiguous_cnt = 0
+        bindings_source = raft_bindings if grp.is_raft else cap_bindings
+
+        for inst in grp.instances:
+            outcome = bindings_source.get(inst.instance_id)
+            matched_cand = outcome.matched_candidate if outcome is not None else None
             zone_id_for_pin: str | None = None
+
             if matched_cand is not None:
-                used_poly_ids.add(matched_cand.poly_id)
                 zone_id = f"Z-{len(zones) + 1:02d}"
                 zone_id_for_pin = zone_id
                 linked_zone_ids.append(zone_id)
@@ -1103,7 +1603,7 @@ def run_condition2_pile_extraction(
                     _build_zone_from_candidate(
                         zone_id=zone_id,
                         level_id=pile_id,
-                        source_tag=grp.tag,
+                        source_tag=grp.display_tag,
                         excavation_level_dmd=dmd_exc if dmd_exc is not None else Decimal("0.00"),
                         raw_elevation_m=raw_exc if raw_exc is not None else Decimal("0.00"),
                         datum_offset_m=datum_offset,
@@ -1116,6 +1616,13 @@ def run_condition2_pile_extraction(
                         plot_height_px=plot_height_px,
                     )
                 )
+            elif outcome is not None and not grp.is_raft:
+                if outcome.status == "AMBIGUOUS":
+                    ambiguous_cnt += 1
+                    ambiguous_diag_tags.append(grp.display_tag)
+                else:
+                    unclosed_cnt += 1
+                    unclosed_diag_tags.append(grp.display_tag)
 
             pin_id = f"P-{len(pins) + 1:02d}"
             linked_pin_ids.append(pin_id)
@@ -1125,20 +1632,67 @@ def run_condition2_pile_extraction(
                     level_id=pile_id,
                     raw_elevation_m=raw_exc if raw_exc is not None else Decimal("0.00"),
                     excavation_level_dmd=dmd_exc if dmd_exc is not None else Decimal("0.00"),
-                    raw_text=grp.tag,
-                    x_ratio=round(anchor.x, 4),
-                    y_ratio=round(anchor.y, 4),
+                    raw_text=grp.display_tag,
+                    x_ratio=round(inst.anchor.x, 4),
+                    y_ratio=round(inst.anchor.y, 4),
                     detection_source=grp.detection_source,
-                    confidence=grp.confidence,
+                    confidence=(
+                        ConfidenceLevel.LOW
+                        if (matched_cand is None and not grp.is_raft)
+                        else grp.confidence
+                    ),
                     zone_id=zone_id_for_pin,
                 )
             )
 
-        primary_anchor = grp.anchors[0] if grp.anchors else None
+        # Fallback unanchored/single-pin schedule-only entry
+        if not grp.instances and grp.fallback_anchor is not None:
+            pin_id = f"P-{len(pins) + 1:02d}"
+            linked_pin_ids.append(pin_id)
+            pins.append(
+                LevelPin(
+                    pin_id=pin_id,
+                    level_id=pile_id,
+                    raw_elevation_m=raw_exc if raw_exc is not None else Decimal("0.00"),
+                    excavation_level_dmd=dmd_exc if dmd_exc is not None else Decimal("0.00"),
+                    raw_text=grp.display_tag,
+                    x_ratio=round(grp.fallback_anchor.x, 4),
+                    y_ratio=round(grp.fallback_anchor.y, 4),
+                    detection_source=grp.detection_source,
+                    confidence=grp.confidence,
+                    zone_id=None,
+                )
+            )
+
+        # Append honest audit flags for optional rafts or unclosed/ambiguous caps (never silent wrong fills)
+        row_confidence = grp.confidence
+        diag_suffixes: list[str] = []
+        if grp.is_raft:
+            diag_suffixes.append("Optional Raft — uncolored unless verified ✓")
+        else:
+            total_inst = len(grp.instances)
+            if unclosed_cnt > 0:
+                diag_suffixes.append(
+                    f"{unclosed_cnt}/{total_inst} cap outline(s) unclosed — verify or draw in Stage 4"
+                )
+                row_confidence = (
+                    ConfidenceLevel.LOW if unclosed_cnt == total_inst else ConfidenceLevel.MEDIUM
+                )
+            if ambiguous_cnt > 0:
+                diag_suffixes.append(
+                    f"{ambiguous_cnt}/{total_inst} cap binding(s) ambiguous — skipped to prevent wrong fill"
+                )
+                row_confidence = ConfidenceLevel.LOW
+        if diag_suffixes:
+            audit = f"{audit} [{' ; '.join(diag_suffixes)}]"
+
+        primary_anchor = (
+            grp.instances[0].anchor if grp.instances else grp.fallback_anchor
+        )
         raw_pile_items.append(
             PileCapItem(
                 pile_id=pile_id,
-                pile_tag=grp.tag,
+                pile_tag=grp.display_tag,
                 top_level_m=grp.top_level_m,
                 thickness_m=grp.thickness_m,
                 pcc_thickness_m=grp.pcc_m,
@@ -1158,17 +1712,19 @@ def run_condition2_pile_extraction(
                 zones_count=len(linked_zone_ids),
                 net_area_sqm=Decimal("0.00"),
                 detection_source=grp.detection_source,
-                confidence=grp.confidence,
+                confidence=row_confidence,
                 formula_audit=audit,
                 raw_text=grp.raw_text,
             )
         )
 
-    # 8b. Attach individual detected pile circles as pins linked to enclosing zone/pile
+    # 9b. Attach individual detected pile circles as pins linked to enclosing non-raft cap zone
     for circle_pt in individual_pile_centers:
         shapely_pt = ShapelyPoint(circle_pt.x, circle_pt.y)
         matched_zone: PlotZone | None = None
         for z in zones:
+            if z.level_id in raft_pile_ids:
+                continue
             from shapely.geometry import Polygon as ShapelyPolygon
 
             if len(z.points) >= 3:
@@ -1177,7 +1733,6 @@ def run_condition2_pile_extraction(
                     matched_zone = z
                     break
         if matched_zone is not None:
-            # Avoid duplicating a pin right on top of the cap tag pin
             if any(math.hypot(p.x_ratio - circle_pt.x, p.y_ratio - circle_pt.y) <= 0.008 for p in pins):
                 continue
             pin_id = f"P-{len(pins) + 1:02d}"
@@ -1200,10 +1755,9 @@ def run_condition2_pile_extraction(
                     item.pin_ids.append(pin_id)
                     break
 
-    # 8c. If 0 pile tags were read but closed structural polygons exist, emit clickable polygon caps
-    #     so the engineer still sees detected footprints on the Stage 3 canvas and can enter values.
-    if not raw_pile_items and candidates:
-        ranked_cands = sorted(candidates, key=lambda c: c.normalized_area, reverse=True)[:16]
+    # 9c. If 0 pile tags were read but closed dark continuous cap polygons exist, emit clickable caps
+    if not raw_pile_items and cap_candidates:
+        ranked_cands = sorted(cap_candidates, key=lambda c: c.normalized_area, reverse=True)[:16]
         for idx, cand in enumerate(ranked_cands):
             pile_id = f"PILE-{idx + 1:02d}"
             tag = f"CAP-{idx + 1:02d}"
@@ -1265,18 +1819,17 @@ def run_condition2_pile_extraction(
                     net_area_sqm=Decimal("0.00"),
                     detection_source=DetectionSource.PILE_CAP.value,
                     confidence=ConfidenceLevel.LOW,
-                    formula_audit=f"{tag}: Polygon detected; enter Top Level & Thickness in Stage 3.",
+                    formula_audit=f"{tag}: Dark continuous cap polygon detected; enter Top Level & Thickness in Stage 3.",
                     raw_text=tag,
                 )
             )
         warnings.append(
-            f"No pile tags were readable in text, but {len(raw_pile_items)} closed cap polygon(s) "
-            "were detected. Click any row or polygon in Stage 3 to enter Top Level & Thickness."
+            f"No pile tags were readable in text, but {len(raw_pile_items)} closed dark-continuous "
+            "cap polygon(s) were detected. Click any row or polygon in Stage 3 to enter Top Level & Thickness."
         )
 
-    # 9. Resolve polygon nesting / net areas and attach net areas back to PileCapItems
+    # 10. Resolve polygon nesting / net areas and attach net areas back to PileCapItems
     zones = resolve_polygon_nesting_and_net_areas(zones)
-    zones = compute_collision_free_labels(zones, force_recompute=True)
     zone_area_by_id = {z.zone_id: z.area_sqm for z in zones}
 
     enriched_piles: list[PileCapItem] = []
@@ -1295,10 +1848,17 @@ def run_condition2_pile_extraction(
 
     sorted_piles = sort_pile_items_shallowest_first(enriched_piles)
 
-    # 10. Build canonical UniqueLevel[] from piles that have computed DMD levels (for Stage 2/3 parity)
+    # 11. Build canonical UniqueLevel[] from active pile-cap rows (keeping optional PENDING rafts
+    #     isolated from primary pile-cap level colors unless no non-raft pile caps have levels yet)
+    has_non_raft_computed = any(
+        (p.pile_id not in raft_pile_ids) and (p.computed_excavation_level_dmd is not None)
+        for p in sorted_piles
+    )
     computed_callouts: list[ExtractedCallout] = []
     for item in sorted_piles:
         if item.computed_excavation_level_dmd is None:
+            continue
+        if has_non_raft_computed and item.pile_id in raft_pile_ids:
             continue
         raw_exc = (
             quantize_m(
@@ -1336,13 +1896,16 @@ def run_condition2_pile_extraction(
         natural_water_level_dmd=natural_water_level_dmd,
     )
 
-    # Map pile_id -> canonical Level XX for computed items so Stage 3 & existing tests see consistent IDs
+    # Synchronize ONE unified color per unique excavation level (±0.01 m DMD) across pile rows & zones
     elev_to_level: dict[Decimal, UniqueLevel] = {
         lvl.excavation_level_dmd: lvl for lvl in unique_levels
     }
     pile_id_to_level: dict[str, UniqueLevel] = {}
     synced_piles: list[PileCapItem] = []
     for item in sorted_piles:
+        if has_non_raft_computed and item.pile_id in raft_pile_ids:
+            synced_piles.append(item)
+            continue
         matched_lvl: UniqueLevel | None = None
         if item.computed_excavation_level_dmd is not None:
             for k_elev, lvl in elev_to_level.items():
@@ -1371,25 +1934,48 @@ def run_condition2_pile_extraction(
         else:
             synced_zones.append(z)
 
+    synced_zones = compute_collision_free_labels(synced_zones, force_recompute=True)
     unique_levels = attach_zone_metrics_to_levels(unique_levels, synced_zones)
 
-    # 11. Non-crashing engineering advisories for empty or partial extractions
+    # 12. Transparent engineering advisories & diagnostics (NEVER silent wrong fills)
     if not synced_piles:
         warnings.append(
             "0 pile caps or pile tags were automatically detected in this drawing. "
             "Use '+ Add Manual Pile / Cap' or 'Drop Pin on Plot' in Stage 3 to enter pile data."
         )
     else:
-        pending_missing = sum(1 for p in synced_piles if p.computed_excavation_level_dmd is None)
+        pending_missing = sum(
+            1
+            for p in synced_piles
+            if p.computed_excavation_level_dmd is None and p.pile_id not in raft_pile_ids
+        )
         if pending_missing > 0:
             warnings.append(
                 f"{pending_missing} of {len(synced_piles)} detected pile/cap row(s) are missing "
                 "Top Level or Thickness — click each row in Stage 3 to fill all 4 fields and tick ✓."
             )
+    if unclosed_diag_tags:
+        unique_unclosed = sorted(set(unclosed_diag_tags))
+        warnings.append(
+            f"Diagnostic: {len(unclosed_diag_tags)} pile cap instance(s) ({', '.join(unique_unclosed[:6])}) "
+            "had no closed dark-continuous polygon within margin — left uncolored (no guessed fill); "
+            "inspect pins or draw the cap outline in Stage 4."
+        )
+    if ambiguous_diag_tags:
+        unique_ambig = sorted(set(ambiguous_diag_tags))
+        warnings.append(
+            f"Diagnostic: {len(ambiguous_diag_tags)} pile cap instance(s) ({', '.join(unique_ambig[:6])}) "
+            "were equidistant between multiple caps without a leader cue — skipped to avoid swapping caps."
+        )
+    if raft_pile_ids:
+        warnings.append(
+            f"{len(raft_pile_ids)} optional Raft row(s) detected and kept uncolored by default — "
+            "tick ✓ on a Raft row in Stage 3 only if you want it included in Stage 4/5 color fills."
+        )
     if not synced_zones:
         warnings.append(
-            "0 closed pile-cap polygons were automatically isolated — verify pile pins in Stage 3 "
-            "and use '+ Draw Zone Polygon' in Stage 4 if custom cap outlines are needed."
+            "0 closed dark-continuous pile-cap polygons were automatically isolated — verify pile pins "
+            "in Stage 3 and use '+ Draw Zone Polygon' in Stage 4 if custom cap outlines are needed."
         )
     if used_ocr:
         warnings.append("Raster OCR fallback was used to scan pile tags from the uploaded image.")

@@ -708,3 +708,563 @@ def test_condition2_real_est_2026_024_pdf_uses_topc_for_pc1_pc7_pc10_pcf2_pcf3(
     assert piles["PC-F3"]["top_level_m"] == "2.65"
     assert piles["PC-F3"]["thickness_m"] == "2.50"
     assert piles["PC-F3"]["computed_excavation_level_dmd"] == "0.00"
+
+    # Multi-TOPC disambiguation on PC2 / PC3 / PC5 / PC8 matches Extracted Detail.pdf levels exactly
+    assert piles["PC2 (TOPC +3.15)"]["computed_excavation_level_dmd"] == "1.10"
+    assert piles["PC2 (TOPC +3.95)"]["computed_excavation_level_dmd"] == "1.90"
+    assert piles["PC2 (TOPC +3.15)"]["color_hex"] != piles["PC2 (TOPC +3.95)"]["color_hex"]
+    assert piles["PC2 (TOPC +3.95)"]["color_hex"] == piles["PC1"]["color_hex"]
+    assert piles["PC5 (TOPC +2.65)"]["computed_excavation_level_dmd"] == "0.00"
+    assert piles["PC5 (TOPC +3.15)"]["computed_excavation_level_dmd"] == "0.50"
+    assert piles["PC5 (TOPC +3.95)"]["computed_excavation_level_dmd"] == "1.30"
+    assert piles["PC8 (TOPC +2.65)"]["computed_excavation_level_dmd"] == "0.00"
+    assert piles["PC8 (TOPC +3.95)"]["computed_excavation_level_dmd"] == "1.30"
+
+    # Exactly 7 pile-cap excavation levels (+1.90, +1.30, +1.10, +1.00, +0.70, +0.50, 0.00)
+    ws_data = ext.json()
+    assert [lvl["excavation_level_dmd"] for lvl in ws_data["levels"]] == [
+        "1.90", "1.30", "1.10", "1.00", "0.70", "0.50", "0.00",
+    ]
+    # Optional Rafts remain PENDING & neutral slate (#64748B) by default (zero Raft color bleed)
+    raft_rows = [p for p in ws_data["pile_items"] if p["pile_tag"].upper().startswith("RAFT")]
+    assert len(raft_rows) >= 2
+    assert all(r["verification_status"] == "PENDING" and r["color_hex"] == "#64748B" for r in raft_rows)
+
+    # Dark-continuous caps bound 1-to-1 (76/76 including 13/13 chamfered PC13 & Raft-adjacent caps!)
+    cap_rows = [p for p in ws_data["pile_items"] if not p["pile_tag"].upper().startswith("RAFT")]
+    total_cap_zones = sum(p["zones_count"] for p in cap_rows)
+    assert total_cap_zones == 76
+    assert piles["PC13"]["zones_count"] == 13
+    assert piles["PC2 (TOPC +3.15)"]["zones_count"] == 3
+    assert piles["PC3 (TOPC +3.15)"]["zones_count"] == 1
+    assert piles["PC6"]["zones_count"] == 1
+    assert piles["PC8 (TOPC +2.65)"]["zones_count"] == 1
+    assert not any("diagnostic:" in w.lower() for w in ws_data["warnings"])
+
+    # Approve non-raft caps -> Stage 4/5 has exact 7 visible per-level callout pills & valid PDF
+    for p in cap_rows:
+        r_ver = isolated_client.patch(
+            f"/api/estimations/{est_id}/piles/{p['pile_id']}",
+            json={"verification_status": "VERIFIED"},
+        )
+        assert r_ver.status_code == 200, r_ver.text
+
+    ws_ver = isolated_client.get(f"/api/estimations/{est_id}/workspace").json()
+    verified_caps = [p for p in ws_ver["pile_items"] if p["is_verified"] and not p["is_excluded"]]
+    app_r = isolated_client.put(
+        f"/api/estimations/{est_id}/approve-levels",
+        json={
+            "natural_water_level_dmd": "2.00",
+            "existing_ground_level_dmd": "4.15",
+            "levels": [
+                {
+                    "level_id": None,
+                    "excavation_level_dmd": p["computed_excavation_level_dmd"],
+                    "source_member_tag": p["pile_tag"],
+                    "color_hex": p["color_hex"],
+                    "x_ratio": p["x_ratio"],
+                    "y_ratio": p["y_ratio"],
+                    "detection_source": p["detection_source"],
+                    "zone_ids": p["zone_ids"],
+                    "pile_id": p["pile_id"],
+                    "pile_tag": p["pile_tag"],
+                    "top_level_m": p["top_level_m"],
+                    "thickness_m": p["thickness_m"],
+                    "pcc_thickness_m": p["pcc_thickness_m"],
+                    "roadbase_thickness_m": p["roadbase_thickness_m"],
+                    "verification_status": "VERIFIED",
+                    "is_verified": True,
+                    "computed_excavation_level_dmd": p["computed_excavation_level_dmd"],
+                }
+                for p in verified_caps
+            ],
+            "zone_reassignments": [],
+            "engineer_notes": ["Verified 76 pile caps; optional Rafts excluded."],
+        },
+    )
+    assert app_r.status_code == 200, app_r.text
+    approved_ws = app_r.json()
+    assert len(approved_ws["levels"]) == 7
+    assert len(approved_ws["zones"]) == total_cap_zones
+    # Dense multi-cap layout collapses to 7 clean per-level callout pills (not 75!)
+    assert sum(1 for z in approved_ws["zones"] if z["show_callout"]) == 7
+    pdf_r = isolated_client.get(f"/api/estimations/{est_id}/export/pdf")
+    assert pdf_r.status_code == 200 and pdf_r.content.startswith(b"%PDF-")
+
+
+def _build_dotted_bleed_and_multi_topc_pdf() -> bytes:
+    """CTB-style PDF: dark continuous caps + dense light-gray dotted gridlines + touching Raft + multi-TOPC PC2."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1190, height=842)
+
+    # Dense light-gray dotted/dashed gridlines & false dotted boxes (MUST NEVER be colored)
+    for gx in range(80, 1080, 100):
+        page.draw_line((gx, 60), (gx, 740), color=(0.67, 0.67, 0.67), width=0.48, dashes="[4 4] 0")
+    for gy in range(80, 740, 90):
+        page.draw_line((60, gy), (1100, gy), color=(0.67, 0.67, 0.67), width=0.48, dashes="[4 4] 0")
+    # Maroon thin dimension lines across the sheet
+    page.draw_rect(pymupdf.Rect(90, 90, 1050, 700), color=(0.36, 0.0, 0.0), width=0.24)
+
+    # Cap 1: PC2 @ TOPC +3.15 (dark continuous black w=0.80) with callout OUTSIDE right below it
+    page.draw_rect(pymupdf.Rect(140, 140, 210, 220), color=(0.0, 0.0, 0.0), width=0.80)
+    # Thin text-callout wrapper box (w=0.24) around label — MUST be rejected, NOT colored as a cap!
+    page.draw_rect(pymupdf.Rect(140, 228, 225, 272), color=(0.0, 0.0, 0.0), width=0.24)
+    page.insert_text((146, 240), "PC2", fontsize=9)
+    page.insert_text((146, 250), "T = 1900 mm", fontsize=8)
+    page.insert_text((146, 260), "TOPC= +3.150 DMD", fontsize=8)
+    page.insert_text((146, 269), "PCOL = +1.350 DMD", fontsize=8)
+
+    # Optional Raft touching Cap 1's right edge (210..420) — MUST be quarantined from PC2!
+    page.draw_rect(pymupdf.Rect(210, 140, 430, 300), color=(0.0, 0.0, 0.0), width=0.80)
+    page.insert_text((260, 215), "400mm THK. RAFT", fontsize=10)
+    page.insert_text((260, 232), "TOF +3.150 m", fontsize=9)
+
+    # Cap 2: PC2 @ TOPC +3.95 (same tag PC2, DIFFERENT TOPC!) with outside callout
+    page.draw_rect(pymupdf.Rect(560, 140, 630, 220), color=(0.0, 0.0, 0.0), width=0.80)
+    page.insert_text((565, 235), "PC2", fontsize=9)
+    page.insert_text((565, 246), "T = 1900 mm", fontsize=8)
+    page.insert_text((565, 257), "TOPC= +3.950 DMD", fontsize=8)
+
+    # Cap 3: PC1 @ TOPC +3.95 (same final DMD +1.90 as PC2 @ +3.95 -> MUST share same color!)
+    page.draw_rect(pymupdf.Rect(780, 140, 845, 210), color=(0.0, 0.0, 0.0), width=0.80)
+    page.insert_text((785, 226), "PC1", fontsize=9)
+    page.insert_text((785, 237), "T = 1900 mm", fontsize=8)
+    page.insert_text((785, 248), "TOPC= +3.950 DMD", fontsize=8)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_condition2_zero_dotted_grid_bleed_raft_quarantine_and_multi_topc_split(
+    isolated_client: TestClient,
+) -> None:
+    """Dotted gray gridlines & text-wrapper boxes never color-bleed; Raft stays optional; PC2 splits by TOPC."""
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-BLEED")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[("structural_drawings", ("ctb_grid_bleed.pdf", _build_dotted_bleed_and_multi_topc_pdf(), "application/pdf"))],
+    )
+    assert up.status_code == 201, up.text
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    assert "PC2 (TOPC +3.15)" in piles
+    assert "PC2 (TOPC +3.95)" in piles
+    assert "PC1" in piles
+    assert "RAFT 400MM" in piles
+
+    assert piles["PC2 (TOPC +3.15)"]["computed_excavation_level_dmd"] == "1.10"
+    assert piles["PC2 (TOPC +3.95)"]["computed_excavation_level_dmd"] == "1.90"
+    assert piles["PC1"]["computed_excavation_level_dmd"] == "1.90"
+
+    # Same excavation level (+1.90) shares identical color; +1.10 gets distinct color; Raft stays neutral slate
+    assert piles["PC1"]["color_hex"] == piles["PC2 (TOPC +3.95)"]["color_hex"]
+    assert piles["PC2 (TOPC +3.15)"]["color_hex"] != piles["PC2 (TOPC +3.95)"]["color_hex"]
+    assert piles["RAFT 400MM"]["color_hex"] == "#64748B"
+
+    # Each pile cap binds strictly to its own dark cap (never the touching Raft or dotted grid cell)
+    zones_by_id = {z["zone_id"]: z for z in ws["zones"]}
+    for tag in ("PC2 (TOPC +3.15)", "PC2 (TOPC +3.95)", "PC1"):
+        assert piles[tag]["zones_count"] == 1
+        z = zones_by_id[piles[tag]["zone_ids"][0]]
+        xs = [pt["x"] for pt in z["points"]]
+        ys = [pt["y"] for pt in z["points"]]
+        # Dark cap width is ~70pt/1190 (~0.06), never swallowing the touching 220pt Raft or grid cell
+        assert (max(xs) - min(xs)) < 0.10
+        assert (max(ys) - min(ys)) < 0.13
+        # Must NOT match the thin text-callout wrapper box below y=228/842 (0.27)
+        assert min(ys) < 0.22
+
+
+def _build_faint_uniform_weight_leader_pdf() -> bytes:
+    """Alternate consultant export: uniform single stroke weight (w=0.50), faint dark-gray ink (lum=0.35),
+    exploded black dashed box (MUST reject), and shifted callouts bound via angled leader lines."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1190, height=842)
+    faint_ink = (0.35, 0.35, 0.35)
+
+    # Exploded dark dashed box (6 short collinear dashes per edge) — MUST be rejected by exploded-dash filter!
+    for i in range(6):
+        x0 = 120 + i * 18
+        page.draw_line((x0, 480), (x0 + 10, 480), color=faint_ink, width=0.50)
+        page.draw_line((x0, 580), (x0 + 10, 580), color=faint_ink, width=0.50)
+    for i in range(6):
+        y0 = 480 + i * 17
+        page.draw_line((120, y0), (120, y0 + 9), color=faint_ink, width=0.50)
+        page.draw_line((220, y0), (220, y0 + 9), color=faint_ink, width=0.50)
+
+    # Two close uniform-weight faint-ink pile caps (PC5 left, PC6 right)
+    page.draw_rect(pymupdf.Rect(280, 180, 360, 260), color=faint_ink, width=0.50)
+    page.draw_rect(pymupdf.Rect(385, 180, 465, 260), color=faint_ink, width=0.50)
+
+    # Shifted callout for PC5 connected with a maroon angled leader pointing into LEFT cap (320, 220)
+    page.draw_line((240, 290), (310, 235), color=(0.45, 0.05, 0.05), width=0.25)
+    page.insert_text((215, 300), "PC5", fontsize=9)
+    page.insert_text((215, 312), "T = 2500 mm", fontsize=8)
+    page.insert_text((215, 324), "TOPC= +3.950 DMD", fontsize=8)
+
+    # Shifted callout for PC6 connected with a maroon angled leader pointing into RIGHT cap (425, 220)
+    page.draw_line((510, 290), (440, 235), color=(0.45, 0.05, 0.05), width=0.25)
+    page.insert_text((505, 300), "PC6", fontsize=9)
+    page.insert_text((505, 312), "T = 2500 mm", fontsize=8)
+    page.insert_text((505, 324), "TOPC= +3.150 DMD", fontsize=8)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_condition2_uniform_weight_faint_pdf_and_shifted_leader_binding(
+    isolated_client: TestClient,
+) -> None:
+    """Adaptive stroke thresholds handle faint single-weight PDFs and bind shifted callouts via leaders."""
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-FAINT")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[("structural_drawings", ("faint_uniform_leader.pdf", _build_faint_uniform_weight_leader_pdf(), "application/pdf"))],
+    )
+    assert up.status_code == 201, up.text
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    assert piles["PC5"]["computed_excavation_level_dmd"] == "1.30"
+    assert piles["PC6"]["computed_excavation_level_dmd"] == "0.50"
+    assert piles["PC5"]["zones_count"] == 1
+    assert piles["PC6"]["zones_count"] == 1
+    # Only the 2 real faint-ink caps should produce zones (exploded dashed box must be ignored)
+    assert len(ws["zones"]) == 2
+    zones_by_id = {z["zone_id"]: z for z in ws["zones"]}
+    z_pc5 = zones_by_id[piles["PC5"]["zone_ids"][0]]
+    z_pc6 = zones_by_id[piles["PC6"]["zone_ids"][0]]
+    # Verify PC5 bound to the LEFT cap and PC6 bound to the RIGHT cap (zero cap swap)
+    assert z_pc5["x_ratio"] < z_pc6["x_ratio"]
+
+
+def _build_unclosed_and_ambiguous_caps_pdf() -> bytes:
+    """PDF testing Approval Condition #1: 1 clean cap (PC1), 1 unclosed cap inside dotted box (PC2),
+    and 1 equidistant ambiguous tag between two identical caps with no leader (PC3)."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1190, height=842)
+
+    # PC1: Closed dark continuous cap -> MUST bind cleanly
+    page.draw_rect(pymupdf.Rect(120, 140, 200, 220), color=(0.0, 0.0, 0.0), width=0.80)
+    page.insert_text((130, 238), "PC1", fontsize=9)
+    page.insert_text((130, 250), "T = 1900 mm", fontsize=8)
+    page.insert_text((130, 262), "TOPC= +3.950 DMD", fontsize=8)
+
+    # PC2: Unclosed U-shape (entire bottom edge missing) overlaid by a gray dotted box -> MUST NOT fill dotted box!
+    page.draw_line((420, 140), (500, 140), color=(0.0, 0.0, 0.0), width=0.80)
+    page.draw_line((420, 140), (420, 220), color=(0.0, 0.0, 0.0), width=0.80)
+    page.draw_line((500, 140), (500, 220), color=(0.0, 0.0, 0.0), width=0.80)
+    page.draw_rect(pymupdf.Rect(420, 140, 500, 220), color=(0.67, 0.67, 0.67), width=0.48, dashes="[3 3] 0")
+    page.insert_text((435, 238), "PC2", fontsize=9)
+    page.insert_text((435, 250), "T = 1900 mm", fontsize=8)
+    page.insert_text((435, 262), "TOPC= +3.950 DMD", fontsize=8)
+
+    # PC3: Placed dead-center equidistant between two identical closed caps (no leader) -> MUST flag ambiguous!
+    page.draw_rect(pymupdf.Rect(740, 140, 810, 210), color=(0.0, 0.0, 0.0), width=0.80)
+    page.draw_rect(pymupdf.Rect(850, 140, 920, 210), color=(0.0, 0.0, 0.0), width=0.80)
+    page.insert_text((821, 178), "PC3", fontsize=9)
+    page.insert_text((812, 232), "T = 1900 mm", fontsize=8)
+    page.insert_text((812, 244), "TOPC= +3.150 DMD", fontsize=8)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_condition2_unclosed_and_ambiguous_caps_emit_diagnostics_without_silent_wrong_fills(
+    isolated_client: TestClient,
+) -> None:
+    """Unclosed & equidistant ambiguous caps are never guessed; explicit audit flags & warnings are emitted."""
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-DIAG")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[("structural_drawings", ("diag_unclosed_ambig.pdf", _build_unclosed_and_ambiguous_caps_pdf(), "application/pdf"))],
+    )
+    assert up.status_code == 201, up.text
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    # PC1 binds cleanly to its closed dark cap
+    assert piles["PC1"]["zones_count"] == 1
+    assert piles["PC1"]["confidence"] == "HIGH"
+
+    # PC2 has NO closed dark cap -> MUST NOT fill the dotted overlay; emits unclosed audit + warning
+    assert piles["PC2"]["zones_count"] == 0
+    assert piles["PC2"]["confidence"] == "LOW"
+    assert "unclosed" in (piles["PC2"]["formula_audit"] or "").lower()
+
+    # PC3 is dead-center equidistant between two identical caps -> refuses to guess; emits ambiguous audit
+    assert piles["PC3"]["zones_count"] == 0
+    assert piles["PC3"]["confidence"] == "LOW"
+    assert "ambiguous" in (piles["PC3"]["formula_audit"] or "").lower()
+
+    # Workspace warnings surface transparent diagnostics for both
+    diag_warnings = " ".join(ws["warnings"]).lower()
+    assert "diagnostic:" in diag_warnings
+    assert "pc2" in diag_warnings
+    assert "pc3" in diag_warnings
+
+
+def test_condition2_dxf_continuous_only_ignores_dashed_grid_and_tie_beam_layers(
+    isolated_client: TestClient,
+    tmp_path: Path,
+) -> None:
+    """DXF Condition 2 keeps ONLY CONTINUOUS structural pile caps and ignores DASHED/GRID/TIE_BEAM loops."""
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    doc.linetypes.add("DASHED", pattern=[0.5, 0.25, -0.25])
+    doc.layers.add("PILE_CAPS", linetype="CONTINUOUS")
+    doc.layers.add("GRID", linetype="CONTINUOUS")
+    doc.layers.add("TIE_BEAM", linetype="CONTINUOUS")
+    msp = doc.modelspace()
+
+    # Outer plot perimeter
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 80), (0, 80)], close=True, dxfattribs={"layer": "0"})
+    # Non-structural GRID box & TIE_BEAM box & DASHED cap box (ALL must be ignored!)
+    msp.add_lwpolyline([(8, 8), (92, 8), (92, 72), (8, 72)], close=True, dxfattribs={"layer": "GRID"})
+    msp.add_lwpolyline([(30, 28), (60, 28), (60, 34), (30, 34)], close=True, dxfattribs={"layer": "TIE_BEAM"})
+    msp.add_lwpolyline(
+        [(10, 50), (26, 50), (26, 66), (10, 66)],
+        close=True,
+        dxfattribs={"layer": "PILE_CAPS", "linetype": "DASHED"},
+    )
+    # Two real CONTINUOUS pile caps
+    msp.add_lwpolyline([(14, 22), (30, 22), (30, 40), (14, 40)], close=True, dxfattribs={"layer": "PILE_CAPS"})
+    msp.add_text("PC1", dxfattribs={"height": 1.6}).set_placement((17, 17))
+    msp.add_text("T = 1900 mm", dxfattribs={"height": 1.2}).set_placement((17, 14.5))
+    msp.add_text("TOPC= +3.950 DMD", dxfattribs={"height": 1.2}).set_placement((17, 12.0))
+
+    msp.add_lwpolyline([(60, 22), (76, 22), (76, 40), (60, 40)], close=True, dxfattribs={"layer": "PILE_CAPS"})
+    msp.add_text("PC7", dxfattribs={"height": 1.6}).set_placement((63, 17))
+    msp.add_text("T = 2500 mm", dxfattribs={"height": 1.2}).set_placement((63, 14.5))
+    msp.add_text("TOPC= +3.950 DMD", dxfattribs={"height": 1.2}).set_placement((63, 12.0))
+
+    dxf_path = tmp_path / "c2_continuous_only.dxf"
+    doc.saveas(str(dxf_path))
+
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-DXF-CONT")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[("structural_drawings", ("c2_continuous.dxf", dxf_path.read_bytes(), "application/dxf"))],
+    )
+    assert up.status_code == 201, up.text
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    assert piles["PC1"]["computed_excavation_level_dmd"] == "1.90"
+    assert piles["PC7"]["computed_excavation_level_dmd"] == "1.30"
+    assert piles["PC1"]["zones_count"] == 1
+    assert piles["PC7"]["zones_count"] == 1
+    # Strictly only the 2 CONTINUOUS structural pile caps produce zones (GRID / TIE_BEAM / DASHED ignored)
+    assert len(ws["zones"]) == 2
+
+
+@pytest.mark.skipif(
+    not _REAL_PILE_CAP_PDF.exists(),
+    reason="Local sample drawing Docs/PileCapLayout/EST-2026-024_Landscape_Plot.pdf not present",
+)
+def test_condition2_real_est_2026_024_tight_manual_crop_resolves_all_76_caps(
+    isolated_client: TestClient,
+) -> None:
+    """Tight wide horizontal manual crop (mirroring EST-2026-030) stays crop-invariant: 76/76 caps."""
+    est_id = _create_estimation(isolated_client, "EST-2026-030-CROP")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[
+            (
+                "structural_drawings",
+                (_REAL_PILE_CAP_PDF.name, _REAL_PILE_CAP_PDF.read_bytes(), "application/pdf"),
+            )
+        ],
+    )
+    assert up.status_code == 201, up.text
+
+    # Apply tight wide horizontal crop excluding bottom schedule & right title block
+    crop_r = isolated_client.post(
+        f"/api/estimations/{est_id}/crop-plot",
+        json={"x_min": 0.04, "y_min": 0.04, "x_max": 0.85, "y_max": 0.66},
+    )
+    assert crop_r.status_code == 200, crop_r.text
+
+    ext = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    )
+    assert ext.status_code == 200, ext.text
+    ws = ext.json()
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    cap_rows = [p for p in ws["pile_items"] if not p["pile_tag"].upper().startswith("RAFT")]
+
+    assert sum(p["zones_count"] for p in cap_rows) == 76
+    # All 5 previously missing caps under manual crop resolve cleanly with HIGH confidence
+    assert piles["PC13"]["zones_count"] == 13 and piles["PC13"]["confidence"] == "HIGH"
+    assert piles["PC2 (TOPC +3.15)"]["zones_count"] == 3 and piles["PC2 (TOPC +3.15)"]["confidence"] == "HIGH"
+    assert piles["PC3 (TOPC +3.15)"]["zones_count"] == 1 and piles["PC3 (TOPC +3.15)"]["confidence"] == "HIGH"
+    assert piles["PC6"]["zones_count"] == 1 and piles["PC6"]["confidence"] == "HIGH"
+    assert piles["PC8 (TOPC +2.65)"]["zones_count"] == 1 and piles["PC8 (TOPC +2.65)"]["confidence"] == "HIGH"
+    assert [lvl["excavation_level_dmd"] for lvl in ws["levels"]] == [
+        "1.90", "1.30", "1.10", "1.00", "0.70", "0.50", "0.00",
+    ]
+    assert not any("diagnostic:" in w.lower() for w in ws["warnings"])
+
+
+def _build_chamfered_135deg_and_open_cap_pdf() -> bytes:
+    """Synthetic PDF with a 135-deg chamfered hexagonal cap having a 0.0008 corner micro-gap (PC13)
+    plus a genuinely open 3-sided cap (PC14) that must stay unclosed with Diagnostic warning."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1190, height=842)
+
+    # PC13: 6-sided chamfered hexagonal cap with a 0.95pt (~0.0008) gap at a 135-deg corner (220, 200.95 vs 220, 200.0)
+    page.draw_line((140, 170), (190, 170), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((190, 170), (220, 200.0), color=(0.0, 0.0, 0.0), width=0.60)
+    # 0.95pt micro-gap at 135-deg chamfer vertex (220, 200.0 -> 220, 200.95)
+    page.draw_line((220, 200.95), (220, 250), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((220, 250), (190, 280), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((190, 280), (140, 280), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((140, 280), (140, 170), color=(0.0, 0.0, 0.0), width=0.60)
+    page.insert_text((155, 296), "PC13", fontsize=9)
+    page.insert_text((155, 308), "T = 2500 mm", fontsize=8)
+    page.insert_text((155, 320), "TOPC= +3.950 DMD", fontsize=8)
+
+    # PC14: Genuinely open U-shape (entire 80pt bottom edge missing) -> MUST remain unclosed
+    page.draw_line((500, 170), (580, 170), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((500, 170), (500, 250), color=(0.0, 0.0, 0.0), width=0.60)
+    page.draw_line((580, 170), (580, 250), color=(0.0, 0.0, 0.0), width=0.60)
+    page.insert_text((515, 268), "PC14", fontsize=9)
+    page.insert_text((515, 280), "T = 2500 mm", fontsize=8)
+    page.insert_text((515, 292), "TOPC= +3.950 DMD", fontsize=8)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_condition2_chamfered_135deg_micro_snap_closes_without_guessing_open_caps(
+    isolated_client: TestClient,
+) -> None:
+    """Angle-independent micro-snap closes 135-deg chamfered caps while genuinely open caps emit diagnostics."""
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-CHAMFER")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[("structural_drawings", ("chamfer_135.pdf", _build_chamfered_135deg_and_open_cap_pdf(), "application/pdf"))],
+    )
+    assert up.status_code == 201, up.text
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    # PC13 135-deg chamfered hexagon closed cleanly
+    assert piles["PC13"]["computed_excavation_level_dmd"] == "1.30"
+    assert piles["PC13"]["zones_count"] == 1
+    assert piles["PC13"]["confidence"] == "HIGH"
+    # PC14 genuinely open -> NOT guessed, emits transparent unclosed diagnostic
+    assert piles["PC14"]["zones_count"] == 0
+    assert piles["PC14"]["confidence"] == "LOW"
+    assert "unclosed" in (piles["PC14"]["formula_audit"] or "").lower()
+    assert any("diagnostic:" in w.lower() and "pc14" in w.lower() for w in ws["warnings"])
+
+
+def _build_wide_crop_sliced_cap_and_touching_siblings_pdf() -> bytes:
+    """Single-weight PDF testing (a) wall-sliced cap reassembly on a wide 2.2:1 manual crop (PC6)
+    and (b) Anti-Merge Guard keeping two touching distinct sibling caps (PC1 & PC2) strictly separate."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=1190, height=842)
+
+    # Top half (y in 80..420) will be manually cropped to a wide 2.4:1 horizontal strip!
+    # 1. PC6: Tall vertical cap sliced right down the middle by an interior wall line (single stroke weight 0.50)
+    page.draw_rect(pymupdf.Rect(140, 110, 184, 240), color=(0.0, 0.0, 0.0), width=0.50)
+    page.draw_line((162, 110), (162, 240), color=(0.0, 0.0, 0.0), width=0.50)
+    page.insert_text((146, 254), "PC6", fontsize=9)
+    page.insert_text((146, 265), "T = 2500 mm", fontsize=8)
+    page.insert_text((146, 276), "TOPC= +3.150 DMD", fontsize=8)
+
+    # 2. Two TOUCHING distinct pile caps (PC1 left, PC2 right) sharing edge x=560 -> MUST NOT MERGE!
+    page.draw_rect(pymupdf.Rect(500, 130, 560, 210), color=(0.0, 0.0, 0.0), width=0.50)
+    page.draw_rect(pymupdf.Rect(560, 130, 620, 210), color=(0.0, 0.0, 0.0), width=0.50)
+    page.insert_text((512, 224), "PC1", fontsize=9)
+    page.insert_text((504, 235), "T = 1900 mm", fontsize=8)
+    page.insert_text((504, 246), "TOPC= +3.950 DMD", fontsize=8)
+
+    page.insert_text((582, 224), "PC2", fontsize=9)
+    page.insert_text((574, 235), "T = 1900 mm", fontsize=8)
+    page.insert_text((574, 246), "TOPC= +3.150 DMD", fontsize=8)
+
+    # Bottom padding text (cropped out)
+    page.insert_text((120, 760), "SCHEDULE FOOTER", fontsize=10)
+
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_condition2_wide_crop_sliced_cap_reassembly_and_anti_merge_guard(
+    isolated_client: TestClient,
+) -> None:
+    """Under a wide 2.4:1 manual crop, wall-sliced PC6 reassembles into one full cap while touching PC1/PC2 stay separate."""
+    est_id = _create_estimation(isolated_client, "EST-2026-C2-ANTIMERGE")
+    up = isolated_client.post(
+        f"/api/estimations/{est_id}/documents",
+        data={"extraction_mode": "PILE_LAYOUT"},
+        files=[
+            (
+                "structural_drawings",
+                ("wide_sliced_siblings.pdf", _build_wide_crop_sliced_cap_and_touching_siblings_pdf(), "application/pdf"),
+            )
+        ],
+    )
+    assert up.status_code == 201, up.text
+
+    # Wide ~2.5:1 manual crop (y spans 0.08..0.46 -> 320pt tall vs 1071pt wide)
+    crop_r = isolated_client.post(
+        f"/api/estimations/{est_id}/crop-plot",
+        json={"x_min": 0.05, "y_min": 0.08, "x_max": 0.95, "y_max": 0.46},
+    )
+    assert crop_r.status_code == 200, crop_r.text
+
+    ws = isolated_client.post(
+        f"/api/estimations/{est_id}/extract",
+        json={"extraction_mode": "PILE_LAYOUT"},
+    ).json()
+    piles = {p["pile_tag"]: p for p in ws["pile_items"]}
+    zones_by_id = {z["zone_id"]: z for z in ws["zones"]}
+
+    # Wall-sliced PC6 recovered as ONE full cap polygon (width ~44/1071 ≈ 0.041, not 22/1071 ≈ 0.020!)
+    assert piles["PC6"]["computed_excavation_level_dmd"] == "0.50"
+    assert piles["PC6"]["zones_count"] == 1
+    z_pc6 = zones_by_id[piles["PC6"]["zone_ids"][0]]
+    pc6_w = max(pt["x"] for pt in z_pc6["points"]) - min(pt["x"] for pt in z_pc6["points"])
+    assert pc6_w >= 0.035
+
+    # Touching distinct sibling caps PC1 (+1.90) & PC2 (+1.10) NEVER merge (2 separate caps, 2 colors!)
+    assert piles["PC1"]["computed_excavation_level_dmd"] == "1.90"
+    assert piles["PC2"]["computed_excavation_level_dmd"] == "1.10"
+    assert piles["PC1"]["zones_count"] == 1
+    assert piles["PC2"]["zones_count"] == 1
+    assert piles["PC1"]["zone_ids"][0] != piles["PC2"]["zone_ids"][0]
+    assert piles["PC1"]["color_hex"] != piles["PC2"]["color_hex"]
+    z_pc1 = zones_by_id[piles["PC1"]["zone_ids"][0]]
+    z_pc2 = zones_by_id[piles["PC2"]["zone_ids"][0]]
+    assert z_pc1["x_ratio"] < z_pc2["x_ratio"]

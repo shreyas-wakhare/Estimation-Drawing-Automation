@@ -347,6 +347,16 @@ export function PileVerificationTable({
                             {pile.pile_tag}
                           </span>
                           <StatusBadge status={pile.verification_status} />
+                          {/^RAFT\b/i.test(pile.pile_tag) &&
+                            !pile.is_verified &&
+                            !pile.is_excluded && (
+                              <span
+                                title="Optional Raft slab — kept uncolored by default unless verified with ✓"
+                                className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600 ring-1 ring-slate-200"
+                              >
+                                Optional Raft
+                              </span>
+                            )}
                         </div>
                         {pile.x_ratio !== null && pile.y_ratio !== null && (
                           <p className="mt-1 ml-6 inline-flex items-center gap-1 font-mono text-[10px] text-slate-500">
